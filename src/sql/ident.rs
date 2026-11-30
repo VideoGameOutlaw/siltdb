@@ -1,0 +1,90 @@
+pub fn quote_ident(name: &str) -> String {
+    if !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.chars().next().unwrap().is_ascii_digit()
+        && !is_keyword(name)
+    {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+pub fn is_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "SELECT"
+            | "FROM"
+            | "WHERE"
+            | "GROUP"
+            | "ORDER"
+            | "BY"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "AS"
+            | "ON"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "OUTER"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "UNION"
+            | "ALL"
+            | "DISTINCT"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "NULL"
+            | "TRUE"
+            | "FALSE"
+            | "IS"
+            | "IN"
+            | "BETWEEN"
+            | "LIKE"
+            | "EXISTS"
+            | "CASE"
+            | "WHEN"
+            | "THEN"
+            | "ELSE"
+            | "END"
+            | "CAST"
+            | "INSERT"
+            | "INTO"
+            | "VALUES"
+            | "UPDATE"
+            | "SET"
+            | "DELETE"
+            | "CREATE"
+            | "TABLE"
+            | "INDEX"
+            | "UNIQUE"
+            | "PRIMARY"
+            | "KEY"
+            | "FOREIGN"
+            | "CHECK"
+            | "DEFAULT"
+            | "CONSTRAINT"
+            | "DROP"
+            | "IF"
+            | "BEGIN"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "TRANSACTION"
+            | "EXPLAIN"
+            | "ANALYZE"
+            | "WITH"
+            | "ASC"
+            | "DESC"
+            | "ISNULL"
+            | "NOTNULL"
+            | "INTEGER"
+            | "INT"
+            | "REAL"
+            | "TEXT"
+            | "BOOLEAN"
+            | "BLOB"
+    )
+}

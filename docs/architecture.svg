@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800">
+  <rect width="1200" height="800" fill="#f4ecd9"/>
+  <rect x="18" y="18" width="1164" height="764" fill="none" stroke="#2a2822" stroke-width="1.2" opacity="0.35"/>
+
+  <text x="46" y="76" font-family="Georgia, 'Times New Roman', serif" font-size="44" fill="#24221c">SiltDB</text>
+  <text x="48" y="108" font-family="Georgia, 'Times New Roman', serif" font-size="18" font-style="italic" fill="#4b463b">a relational database written from scratch in Rust, standard library only</text>
+
+  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c">
+    <rect x="46" y="140" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="165" font-weight="600">SQL</text>
+    <text x="62" y="186" font-size="14" fill="#4b463b">hand-written lexer, Pratt parser, error spans</text>
+
+    <rect x="46" y="218" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="243" font-weight="600">Planner</text>
+    <text x="62" y="264" font-size="14" fill="#4b463b">pushdown, histograms, left-deep DP join order</text>
+
+    <rect x="46" y="296" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="321" font-weight="600">Executor</text>
+    <text x="62" y="342" font-size="14" fill="#4b463b">hash / index nested loop / merge, external sort</text>
+
+    <rect x="46" y="374" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="399" font-weight="600">Catalog and MVCC</text>
+    <text x="62" y="420" font-size="14" fill="#4b463b">snapshots, first-committer-wins, vacuum</text>
+
+    <rect x="46" y="452" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="477" font-weight="600">Buffer pool</text>
+    <text x="62" y="498" font-size="14" fill="#4b463b">CLOCK eviction, pins, WAL page-flush rule</text>
+
+    <rect x="46" y="530" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="555" font-weight="600">Page stores</text>
+    <text x="62" y="576" font-size="14" fill="#4b463b">slotted heap, B+tree, overflow chains</text>
+
+    <rect x="46" y="608" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <text x="62" y="633" font-weight="600">WAL</text>
+    <text x="62" y="654" font-size="14" fill="#4b463b">physical redo, checkpoints, recovery</text>
+
+    <rect x="46" y="686" width="360" height="36" fill="none" stroke="#2a2822" stroke-width="1.3" stroke-dasharray="5 4"/>
+    <text x="62" y="709" font-size="14" fill="#4b463b">Vfs: OS files or fault-injecting memory files</text>
+  </g>
+
+  <g stroke="#2a2822" stroke-width="1.2" fill="none">
+    <path d="M226 198 L226 218"/>
+    <path d="M226 276 L226 296"/>
+    <path d="M226 354 L226 374"/>
+    <path d="M226 432 L226 452"/>
+    <path d="M226 510 L226 530"/>
+    <path d="M226 588 L226 608"/>
+    <path d="M226 666 L226 686"/>
+  </g>
+  <g fill="#2a2822">
+    <path d="M222 215 L226 222 L230 215 Z"/>
+    <path d="M222 293 L226 300 L230 293 Z"/>
+    <path d="M222 371 L226 378 L230 371 Z"/>
+    <path d="M222 449 L226 456 L230 449 Z"/>
+    <path d="M222 527 L226 534 L230 527 Z"/>
+    <path d="M222 605 L226 612 L230 605 Z"/>
+    <path d="M222 683 L226 690 L230 683 Z"/>
+  </g>
+
+  <text x="46" y="758" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#6a6355">MIT licensed. No crates, no unsafe code.</text>
+
+  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" fill="#24221c">
+    <text x="470" y="150" font-size="22" font-weight="600">A 4 KiB page</text>
+    <rect x="470" y="166" width="680" height="86" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <line x1="550" y1="166" x2="550" y2="252" stroke="#2a2822" stroke-width="1"/>
+    <line x1="618" y1="166" x2="618" y2="252" stroke="#2a2822" stroke-width="1"/>
+    <line x1="674" y1="166" x2="674" y2="252" stroke="#2a2822" stroke-width="1"/>
+    <line x1="1000" y1="166" x2="1000" y2="252" stroke="#2a2822" stroke-width="1"/>
+    <text x="478" y="188" font-size="13" font-weight="600">magic</text>
+    <text x="478" y="208" font-size="12" fill="#4b463b">4 bytes</text>
+    <text x="560" y="188" font-size="13" font-weight="600">CRC-32</text>
+    <text x="560" y="208" font-size="12" fill="#4b463b">4 bytes</text>
+    <text x="628" y="188" font-size="13" font-weight="600">LSN</text>
+    <text x="628" y="208" font-size="12" fill="#4b463b">8 bytes</text>
+    <text x="684" y="188" font-size="13" font-weight="600">kind / flags</text>
+    <text x="684" y="208" font-size="12" fill="#4b463b">heap, leaf, interior ...</text>
+    <text x="1010" y="188" font-size="13" font-weight="600">body</text>
+    <text x="1010" y="208" font-size="12" fill="#4b463b">4 KiB total</text>
+
+    <text x="470" y="304" font-size="22" font-weight="600">Slotted heap page</text>
+    <rect x="470" y="320" width="680" height="120" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <rect x="486" y="336" width="132" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
+    <rect x="630" y="336" width="180" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
+    <rect x="822" y="336" width="150" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
+    <rect x="984" y="336" width="150" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
+    <text x="494" y="360" font-size="13">page header</text>
+    <text x="494" y="380" font-size="12" fill="#4b463b">next / prev, slots</text>
+    <text x="638" y="360" font-size="13">record 0</text>
+    <text x="638" y="380" font-size="12" fill="#4b463b">xmin, xmax, data</text>
+    <text x="830" y="360" font-size="13">record 1</text>
+    <text x="830" y="380" font-size="12" fill="#4b463b">inline or overflow</text>
+    <text x="992" y="360" font-size="13">slot directory</text>
+    <text x="992" y="380" font-size="12" fill="#4b463b">grows down</text>
+    <text x="470" y="466" font-size="12" fill="#4b463b">xmin and xmax are commit timestamps. A row is visible when xmin &lt;= snapshot and (xmax = 0 or xmax &gt; snapshot).</text>
+
+    <text x="470" y="508" font-size="22" font-weight="600">WAL record</text>
+    <rect x="470" y="524" width="680" height="78" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
+    <line x1="546" y1="524" x2="546" y2="602" stroke="#2a2822" stroke-width="1"/>
+    <line x1="664" y1="524" x2="664" y2="602" stroke="#2a2822" stroke-width="1"/>
+    <line x1="752" y1="524" x2="752" y2="602" stroke="#2a2822" stroke-width="1"/>
+    <text x="478" y="546" font-size="13" font-weight="600">length</text>
+    <text x="478" y="566" font-size="12" fill="#4b463b">u32</text>
+    <text x="556" y="546" font-size="13" font-weight="600">CRC-32</text>
+    <text x="556" y="566" font-size="12" fill="#4b463b">over LSN onward</text>
+    <text x="674" y="546" font-size="13" font-weight="600">LSN / CTS</text>
+    <text x="674" y="566" font-size="12" fill="#4b463b">record order</text>
+    <text x="762" y="546" font-size="13" font-weight="600">type and payload</text>
+    <text x="762" y="566" font-size="12" fill="#4b463b">page image, commit, checkpoint</text>
+    <text x="470" y="626" font-size="12" fill="#4b463b">A commit appends page after-images, then a commit record, then fsyncs once. Recovery replays them in LSN order.</text>
+
+    <text x="470" y="676" font-size="22" font-weight="600">Design rules</text>
+    <text x="470" y="702" font-size="14" fill="#4b463b">No-steal: pages touched by an uncommitted transaction are never written to the database file.</text>
+    <text x="470" y="724" font-size="14" fill="#4b463b">Redo-only WAL: recovery ignores uncommitted records and truncates a torn tail before replay.</text>
+    <text x="470" y="746" font-size="14" fill="#4b463b">Every page checksum is verified on read; corruption is reported, never ignored.</text>
+  </g>
+</svg>
