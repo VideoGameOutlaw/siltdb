@@ -1,12 +1,19 @@
 use crate::catalog::{Catalog, ColumnSchema, ColumnStats, ForeignKey, IndexSchema, TableSchema};
+use crate::engine::dml::{column_values, index_entry};
+use crate::engine::txn::{RowRef, TableRow};
 use crate::engine::{Database, QueryResult};
 use crate::error::{DbError, DbResult};
+use crate::plan::bind::bind;
+use crate::plan::planner::contains_subquery;
+use crate::plan::{ColMeta, Schema};
 use crate::sql::ast::{ColumnConstraint, CreateIndex, CreateTable, RefSpec, TableConstraint};
+use crate::sql::parser::{count_parameters, parse_expression};
 use crate::storage::btree::BTree;
 use crate::storage::heap::Heap;
 use crate::storage::page::PageId;
+use crate::storage::store::{Storage, VERSION};
 use crate::storage::vfs::Vfs;
-use crate::types::{encode_row, Value};
+use crate::types::{hash_row, Value};
 
 use std::collections::HashSet;
 
@@ -97,6 +104,7 @@ pub fn create_table<V: Vfs>(db: &mut Database<V>, create: &CreateTable) -> DbRes
         }
     }
 
+    reject_unsupported(&checks, &columns, &name)?;
     let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     if let Some(pk) = &primary {
         for c in pk {
@@ -217,8 +225,42 @@ pub fn create_table<V: Vfs>(db: &mut Database<V>, create: &CreateTable) -> DbRes
         new_catalog.persist(storage, cts)
     })?;
     db.catalog = new_catalog;
-    db.storage.maybe_checkpoint()?;
+    db.storage.checkpoint_if_needed();
     Ok(QueryResult::ok(format!("CREATE TABLE {name}")))
+}
+
+/// CHECK and DEFAULT are evaluated a row at a time with no query around them.
+fn reject_unsupported(checks: &[String], columns: &[ColumnSchema], table: &str) -> DbResult<()> {
+    let schema = Schema {
+        cols: columns
+            .iter()
+            .map(|c| ColMeta {
+                table: Some(table.to_string()),
+                name: c.name.clone(),
+                ty: Some(c.ty),
+            })
+            .collect(),
+    };
+    for (sql, what) in checks.iter().map(|c| (c, "CHECK")).chain(
+        columns
+            .iter()
+            .filter_map(|c| c.default_sql.as_ref())
+            .map(|d| (d, "DEFAULT")),
+    ) {
+        let expr = parse_expression(sql)?;
+        if contains_subquery(&expr) || count_parameters(sql)? > 0 {
+            return Err(DbError::Runtime(format!(
+                "{what} may not contain a subquery or a parameter"
+            )));
+        }
+        let scope = if what == "CHECK" {
+            schema.clone()
+        } else {
+            Schema::new()
+        };
+        bind(&expr, &scope, &[])?;
+    }
+    Ok(())
 }
 
 fn unique_name(catalog: &Catalog, used: &HashSet<String>, base: &str) -> String {
@@ -260,17 +302,8 @@ pub fn create_index<V: Vfs>(db: &mut Database<V>, create: &CreateIndex) -> DbRes
     if create.unique {
         let mut keys = HashSet::new();
         for row in &rows {
-            let mut key = Vec::new();
-            let mut null = false;
-            for c in &create.columns {
-                let i = table.column_index(c).unwrap();
-                if row.values[i].is_null() {
-                    null = true;
-                    break;
-                }
-                key.push(row.values[i].clone());
-            }
-            if !null && !keys.insert(encode_row(&key)) {
+            let key = column_values(&table, &create.columns, &row.values)?;
+            if !key.iter().any(Value::is_null) && !keys.insert(hash_row(&key)) {
                 return Err(DbError::DuplicateKey(format!(
                     "existing rows violate unique index {name}"
                 )));
@@ -290,30 +323,7 @@ pub fn create_index<V: Vfs>(db: &mut Database<V>, create: &CreateIndex) -> DbRes
     new_catalog.tables.insert(table.name.clone(), table.clone());
     let cts = db.storage.take_cts();
     db.storage.commit_apply(cts, |storage| {
-        let bt = BTree::create(storage)?;
-        let meta = bt.meta_page;
-        for row in &rows {
-            let mut key = Vec::new();
-            let mut null = false;
-            for c in &create.columns {
-                let i = table.column_index(c).unwrap();
-                if row.values[i].is_null() {
-                    null = true;
-                    break;
-                }
-                key.push(row.values[i].clone());
-            }
-            if null {
-                continue;
-            }
-            match &row.reference {
-                crate::engine::txn::RowRef::Stored(rid) => {
-                    key.push(Value::Integer(rid.to_i64()));
-                    bt.insert(storage, key, &rid.to_i64().to_le_bytes())?;
-                }
-                crate::engine::txn::RowRef::Local(_) => {}
-            }
-        }
+        let meta = build_index(storage, &table, &create.columns, &rows)?;
         if let Some(t) = new_catalog.tables.get_mut(&table.name) {
             for i in &mut t.indexes {
                 if i.name == name {
@@ -324,8 +334,60 @@ pub fn create_index<V: Vfs>(db: &mut Database<V>, create: &CreateIndex) -> DbRes
         new_catalog.persist(storage, cts)
     })?;
     db.catalog = new_catalog;
-    db.storage.maybe_checkpoint()?;
+    db.storage.checkpoint_if_needed();
     Ok(QueryResult::ok(format!("CREATE INDEX {name}")))
+}
+
+fn build_index<V: Vfs>(
+    storage: &Storage<V>,
+    table: &TableSchema,
+    columns: &[String],
+    rows: &[TableRow],
+) -> DbResult<PageId> {
+    let tree = BTree::create(storage)?;
+    for row in rows {
+        if let RowRef::Stored(rid) = row.reference {
+            let key = index_entry(table, columns, &row.values, rid)?;
+            tree.insert(storage, key, &rid.to_i64().to_le_bytes())?;
+        }
+    }
+    Ok(tree.meta_page)
+}
+
+/// Bring a version 1 file up to date. Those files have no index entries for
+/// rows with a NULL key column, so every index is rebuilt.
+pub fn upgrade<V: Vfs>(db: &mut Database<V>) -> DbResult<()> {
+    // Version 1 kept the commit timestamp only in the log, which may be gone.
+    let mut newest = 0;
+    for table in db.catalog.tables.values() {
+        Heap::from_meta(table.heap_meta).for_each(&db.storage, |_, (xmin, xmax), _| {
+            newest = newest.max(xmin).max(xmax);
+            Ok(())
+        })?;
+    }
+    db.storage.raise_cts(newest);
+    let mut new_catalog = db.catalog.clone();
+    let mut rows = Vec::new();
+    for name in db.catalog.tables.keys() {
+        rows.push((name.clone(), db.scan_table(name)?));
+    }
+    let cts = db.storage.take_cts();
+    db.storage.commit_apply(cts, |storage| {
+        for (name, rows) in &rows {
+            let Some(table) = new_catalog.tables.get_mut(name) else {
+                continue;
+            };
+            let snapshot = table.clone();
+            for idx in &mut table.indexes {
+                idx.meta_page = build_index(storage, &snapshot, &idx.columns, rows)?;
+            }
+        }
+        new_catalog.persist(storage, cts)?;
+        storage.set_version(VERSION);
+        Ok(())
+    })?;
+    db.catalog = new_catalog;
+    Ok(())
 }
 
 pub fn drop_table<V: Vfs>(
@@ -361,7 +423,7 @@ pub fn drop_table<V: Vfs>(
     db.storage
         .commit_apply(cts, |storage| new_catalog.persist(storage, cts))?;
     db.catalog = new_catalog;
-    db.storage.maybe_checkpoint()?;
+    db.storage.checkpoint_if_needed();
     Ok(QueryResult::ok(format!("DROP TABLE {name}")))
 }
 
@@ -389,7 +451,7 @@ pub fn drop_index<V: Vfs>(
     db.storage
         .commit_apply(cts, |storage| new_catalog.persist(storage, cts))?;
     db.catalog = new_catalog;
-    db.storage.maybe_checkpoint()?;
+    db.storage.checkpoint_if_needed();
     Ok(QueryResult::ok(format!("DROP INDEX {name}")))
 }
 
@@ -446,7 +508,7 @@ pub fn analyze<V: Vfs>(db: &mut Database<V>, table: Option<&str>) -> DbResult<Qu
     db.storage
         .commit_apply(cts, |storage| new_catalog.persist(storage, cts))?;
     db.catalog = new_catalog;
-    db.storage.maybe_checkpoint()?;
+    db.storage.checkpoint_if_needed();
     Ok(QueryResult::ok(if tables.len() == 1 {
         format!("ANALYZE {}", tables[0])
     } else {

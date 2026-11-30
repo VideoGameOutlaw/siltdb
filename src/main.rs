@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 use siltdb::catalog::{IndexSchema, TableSchema};
+use siltdb::engine::PreparedStatement;
 use siltdb::sql::ast::quote_ident;
 use siltdb::storage::vfs::OsVfs;
 use siltdb::{Database, DbError, QueryResult, Value};
@@ -284,19 +285,12 @@ impl Shell {
     }
 
     fn dump(&mut self) {
-        let mut names: Vec<String> = self.db.catalog().tables.keys().cloned().collect();
-        names.sort();
-        for name in &names {
-            if let Some(t) = self.db.catalog().table(name) {
-                print!("{}", table_ddl(t));
-                for idx in &t.indexes {
-                    if !idx.primary {
-                        println!("{}", index_ddl(t, idx));
-                    }
-                }
-            }
+        let order = self.dump_order();
+        for name in &order {
+            self.schema(Some(name));
         }
-        for name in &names {
+        println!("BEGIN;");
+        for name in &order {
             let sql = format!("SELECT * FROM {}", quote_ident(name));
             match self.db.execute(&sql) {
                 Ok(result) => {
@@ -312,6 +306,29 @@ impl Shell {
                 Err(e) => eprintln!("dump failed for {name}: {e}"),
             }
         }
+        println!("COMMIT;");
+    }
+
+    /// Tables with every referenced table before the tables that refer to it.
+    fn dump_order(&self) -> Vec<String> {
+        let tables = &self.db.catalog().tables;
+        let mut order: Vec<String> = Vec::new();
+        while order.len() < tables.len() {
+            let before = order.len();
+            for (name, t) in tables {
+                let ready = t
+                    .foreign_keys
+                    .iter()
+                    .all(|fk| fk.ref_table == *name || order.contains(&fk.ref_table));
+                if ready && !order.contains(name) {
+                    order.push(name.clone());
+                }
+            }
+            if order.len() == before {
+                break;
+            }
+        }
+        order
     }
 
     fn import(&mut self, file: &str, table: &str, header: bool) -> Result<(), DbError> {
@@ -322,42 +339,44 @@ impl Shell {
             .ok_or_else(|| DbError::Runtime(format!("no such table: {table}")))?
             .clone();
         let text = std::fs::read_to_string(file)?;
-        let mut lines = text.lines();
-        let mut first = true;
-        let mut count = 0usize;
+        let mut records = parse_csv(&text)?;
+        if header && !records.is_empty() {
+            records.remove(0);
+        }
+        let sql = format!(
+            "INSERT INTO {} VALUES ({})",
+            quote_ident(table),
+            vec!["?"; schema.columns.len()].join(", ")
+        );
+        let insert = self.db.prepare(&sql)?;
         self.db.execute("BEGIN")?;
-        for line in lines.by_ref() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if first && header {
-                first = false;
-                continue;
-            }
-            first = false;
-            let fields = parse_csv(line)?;
-            if fields.len() != schema.columns.len() {
+        let result = self.import_rows(insert, &records, schema.columns.len());
+        if result.is_err() {
+            let _ = self.db.execute("ROLLBACK");
+        }
+        result?;
+        println!("imported {} row(s) into {table}", records.len());
+        Ok(())
+    }
+
+    fn import_rows(
+        &mut self,
+        mut insert: PreparedStatement,
+        records: &[Vec<String>],
+        width: usize,
+    ) -> Result<(), DbError> {
+        for fields in records {
+            if fields.len() != width {
                 return Err(DbError::Runtime(format!(
-                    "CSV row has {} fields, expected {}",
+                    "CSV row has {} fields, expected {width}",
                     fields.len(),
-                    schema.columns.len()
                 )));
             }
-            let placeholders = vec!["?"; fields.len()].join(", ");
-            let sql = format!(
-                "INSERT INTO {} VALUES ({})",
-                quote_ident(table),
-                placeholders
-            );
-            let params: Vec<Value> = fields.into_iter().map(Value::Text).collect();
-            if let Err(e) = self.db.execute_params(&sql, &params) {
-                let _ = self.db.execute("ROLLBACK");
-                return Err(e);
-            }
-            count += 1;
+            let params: Vec<Value> = fields.iter().cloned().map(Value::Text).collect();
+            insert.bind_all(&params)?;
+            insert.execute(&mut self.db)?;
         }
         self.db.execute("COMMIT")?;
-        println!("imported {count} row(s) into {table}");
         Ok(())
     }
 }
@@ -678,34 +697,44 @@ fn top_level_semicolon(input: &str) -> Option<usize> {
     None
 }
 
-fn parse_csv(line: &str) -> Result<Vec<String>, DbError> {
+/// Split CSV text into records. Quoted fields may contain commas, doubled
+/// quotes and line breaks; blank lines are skipped.
+fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, DbError> {
+    let mut records = Vec::new();
     let mut fields = Vec::new();
     let mut current = String::new();
-    let mut chars = line.chars().peekable();
     let mut quoted = false;
+    let mut was_quoted = false;
+    let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
-        if quoted {
-            if c == '"' {
-                if chars.peek() == Some(&'"') {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    quoted = false;
-                }
-            } else {
-                current.push(c);
+        match c {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                current.push('"');
+                chars.next();
             }
-        } else if c == '"' {
-            quoted = true;
-        } else if c == ',' {
-            fields.push(std::mem::take(&mut current));
-        } else {
-            current.push(c);
+            '"' => {
+                quoted = !quoted;
+                was_quoted = true;
+            }
+            ',' if !quoted => fields.push(std::mem::take(&mut current)),
+            '\r' if !quoted && chars.peek() == Some(&'\n') => {}
+            '\n' if !quoted => {
+                if !fields.is_empty() || !current.trim().is_empty() || was_quoted {
+                    fields.push(std::mem::take(&mut current));
+                    records.push(std::mem::take(&mut fields));
+                }
+                current.clear();
+                was_quoted = false;
+            }
+            c => current.push(c),
         }
     }
     if quoted {
         return Err(DbError::Runtime("unterminated quote in CSV".into()));
     }
-    fields.push(current);
-    Ok(fields)
+    if !fields.is_empty() || !current.trim().is_empty() || was_quoted {
+        fields.push(current);
+        records.push(fields);
+    }
+    Ok(records)
 }

@@ -1,5 +1,6 @@
 use crate::error::{DbError, DbResult};
-use crate::storage::page::{Page, PageId, PAGE_SIZE};
+use crate::storage::heap::check_page;
+use crate::storage::page::{Page, PageId, PAGE_HEAP, PAGE_SIZE};
 use crate::storage::vfs::{OpenFlags, Vfs, VfsFile};
 
 use std::cell::{Ref, RefCell, RefMut};
@@ -21,6 +22,7 @@ struct PoolState<V: Vfs> {
     page_count: u32,
     durable_lsn: u64,
     undo_page_count: u32,
+    base_frames: usize,
 }
 
 struct Frame {
@@ -59,6 +61,9 @@ impl Frame {
 impl<V: Vfs> BufferPool<V> {
     pub fn open(vfs: V, path: &str, pool_size: Option<usize>) -> DbResult<Self> {
         let file = vfs.open(path, OpenFlags::read_write_create())?;
+        if !file.try_lock_exclusive()? {
+            return Err(DbError::Locked(path.to_string()));
+        }
         let len = file.len()?;
         let page_count = (len / PAGE_SIZE as u64) as u32;
         let size = pool_size.unwrap_or(DEFAULT_POOL_SIZE).max(4);
@@ -74,6 +79,7 @@ impl<V: Vfs> BufferPool<V> {
                 page_count,
                 durable_lsn: 0,
                 undo_page_count: 0,
+                base_frames: size,
             })),
         })
     }
@@ -112,8 +118,8 @@ impl<V: Vfs> BufferPool<V> {
             return Ok(BufferGuard { frame: fr, page });
         }
         if page_id.0 >= st.page_count {
-            return Err(DbError::Internal(format!(
-                "fetch of page {} beyond page count {}",
+            return Err(DbError::Corrupted(format!(
+                "reference to page {} beyond the last page of {}",
                 page_id.0, st.page_count
             )));
         }
@@ -121,8 +127,7 @@ impl<V: Vfs> BufferPool<V> {
         if st.frames[idx].borrow().dirty {
             Self::flush_frame(&mut st, idx)?;
         }
-        let old = st.frames[idx].borrow().page_id;
-        st.map.remove(&old);
+        Self::unmap(&mut st, idx);
         let mut page = Page::zeroed();
         let off = page_id.0 as u64 * PAGE_SIZE as u64;
         st.file.seek(SeekFrom::Start(off))?;
@@ -132,6 +137,9 @@ impl<V: Vfs> BufferPool<V> {
                 "checksum mismatch on page {}",
                 page_id.0
             )));
+        }
+        if page.kind() == PAGE_HEAP {
+            check_page(&page)?;
         }
         let lsn = page.lsn();
         let fr = st.frames[idx].clone();
@@ -156,7 +164,10 @@ impl<V: Vfs> BufferPool<V> {
 
     fn victim(st: &mut PoolState<V>) -> DbResult<usize> {
         let len = st.frames.len();
-        let max_attempts = len * 3;
+        // While a large commit is being applied almost every frame can be
+        // unevictable. Bound the sweep so that allocating a page stays O(1)
+        // instead of rescanning the whole grown pool every time.
+        let max_attempts = (len * 3).min(st.base_frames * 3);
         let mut attempts = 0usize;
         while attempts < max_attempts {
             attempts += 1;
@@ -179,6 +190,18 @@ impl<V: Vfs> BufferPool<V> {
         st.frames.push(Rc::new(RefCell::new(Frame::empty())));
         st.clock = idx;
         Ok(idx)
+    }
+
+    /// Forget what a victim frame held. Only a mapping that points at this very
+    /// frame is removed, and the frame keeps no stale id if the read fails.
+    fn unmap(st: &mut PoolState<V>, idx: usize) {
+        let frame = st.frames[idx].clone();
+        let mut frame = frame.borrow_mut();
+        if st.map.get(&frame.page_id) == Some(&idx) {
+            st.map.remove(&frame.page_id);
+        }
+        frame.page_id = PageId::INVALID;
+        frame.undo = None;
     }
 
     fn flush_frame(st: &mut PoolState<V>, idx: usize) -> DbResult<()> {
@@ -217,8 +240,7 @@ impl<V: Vfs> BufferPool<V> {
         if st.frames[idx].borrow().dirty {
             Self::flush_frame(&mut st, idx)?;
         }
-        let old = st.frames[idx].borrow().page_id;
-        st.map.remove(&old);
+        Self::unmap(&mut st, idx);
         let mut page = Page::new(0);
         page.seal();
         let fr = st.frames[idx].clone();
@@ -245,8 +267,17 @@ impl<V: Vfs> BufferPool<V> {
 
     pub fn rollback_apply(&self) {
         let mut st = self.state.borrow_mut();
+        let keep = st.undo_page_count;
+        let mut dropped = Vec::new();
         for fr in &st.frames {
             let mut f = fr.borrow_mut();
+            if f.page_id != PageId::INVALID && f.page_id.0 >= keep {
+                // Allocated by the failed commit: the page id will be handed
+                // out again, so the stale frame must not survive.
+                dropped.push(f.page_id);
+                *f = Frame::empty();
+                continue;
+            }
             if let Some(u) = f.undo.take() {
                 *f.page.borrow_mut() = u.page;
                 f.lsn = u.lsn;
@@ -254,7 +285,10 @@ impl<V: Vfs> BufferPool<V> {
                 f.needs_log = u.needs_log;
             }
         }
-        st.page_count = st.undo_page_count;
+        for pid in dropped {
+            st.map.remove(&pid);
+        }
+        st.page_count = keep;
     }
 
     pub fn prepare_commit(&self, lsn: u64) -> Vec<(PageId, Vec<u8>)> {
@@ -339,6 +373,20 @@ impl<V: Vfs> BufferPool<V> {
         }
     }
 
+    /// Raw leading bytes of the file, at most one page, with no checks.
+    pub fn raw_prefix(&self) -> DbResult<Vec<u8>> {
+        let mut st = self.state.borrow_mut();
+        let len = st.file.len()?.min(PAGE_SIZE as u64) as usize;
+        let mut out = vec![0u8; len];
+        st.file.seek(SeekFrom::Start(0))?;
+        st.file.read_exact(&mut out)?;
+        Ok(out)
+    }
+
+    pub fn file_len(&self) -> DbResult<u64> {
+        Ok(self.state.borrow().file.len()?)
+    }
+
     pub fn install_page(&self, page_id: PageId, page: Page) -> DbResult<()> {
         let mut st = self.state.borrow_mut();
         if page_id.0 >= st.page_count {
@@ -353,8 +401,7 @@ impl<V: Vfs> BufferPool<V> {
                 if st.frames[idx].borrow().dirty {
                     Self::flush_frame(&mut st, idx)?;
                 }
-                let old = st.frames[idx].borrow().page_id;
-                st.map.remove(&old);
+                Self::unmap(&mut st, idx);
                 st.map.insert(page_id, idx);
                 idx
             }

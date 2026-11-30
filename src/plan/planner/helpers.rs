@@ -1,4 +1,5 @@
 use super::*;
+use crate::plan::bind::map_children;
 
 pub(super) fn resolve_projection_name(expr: &Expr, projection: &[SelectItem]) -> Option<String> {
     if projection
@@ -121,14 +122,24 @@ pub(super) fn renamed_schema(inner: &Schema, table: &str, columns: Option<&[Stri
     }
 }
 
-pub(super) fn agg_schema(group_by: &[Expr], calls: &[AggCall]) -> Schema {
+/// Output of an aggregate: group keys, then aggregate values. A key that is a
+/// plain column keeps its name so that a correlated subquery in HAVING or the
+/// select list can refer to it.
+pub(super) fn agg_schema(group_by: &[Expr], calls: &[AggCall], input: &Schema) -> Schema {
     let mut cols = Vec::new();
-    for i in 0..group_by.len() {
-        cols.push(ColMeta {
+    for (i, g) in group_by.iter().enumerate() {
+        let source = match g {
+            Expr::Column { table, name } => lookup(input, table.as_deref(), name)
+                .ok()
+                .flatten()
+                .map(|p| input.cols[p].clone()),
+            _ => None,
+        };
+        cols.push(source.unwrap_or(ColMeta {
             table: None,
             name: format!("__g{i}"),
             ty: None,
-        });
+        }));
     }
     for i in 0..calls.len() {
         cols.push(ColMeta {
@@ -237,30 +248,16 @@ pub(super) fn collect_aggregates(expr: &Expr, calls: &mut Vec<AggCall>) -> DbRes
                     "nested aggregate functions are not supported".into(),
                 ));
             }
-            let func = match name.to_ascii_uppercase().as_str() {
-                "COUNT" => AggFunc::Count,
-                "SUM" => AggFunc::Sum,
-                "AVG" => AggFunc::Avg,
-                "MIN" => AggFunc::Min,
-                "MAX" => AggFunc::Max,
-                _ => unreachable!(),
-            };
-            let call = AggCall {
-                func,
-                arg: if *star {
-                    None
-                } else {
-                    Some(
-                        args.first()
-                            .cloned()
-                            .ok_or_else(|| DbError::Runtime(format!("{name} needs an argument")))?,
-                    )
-                },
-                distinct: *distinct,
-            };
-            if *star && !args.is_empty() {
-                return Err(DbError::Runtime("COUNT(*) takes no argument".into()));
+            let upper = name.to_ascii_uppercase();
+            if *star && upper != "COUNT" {
+                return Err(DbError::Runtime(format!("{upper}(*) is not valid")));
             }
+            if !*star && args.len() != 1 {
+                return Err(DbError::Runtime(format!("{upper} takes one argument")));
+            }
+            let Some(call) = aggregate_call(expr) else {
+                return Ok(());
+            };
             if !calls.contains(&call) {
                 calls.push(call);
             }
@@ -336,128 +333,45 @@ pub(super) fn same_expr(a: &Expr, b: &Expr) -> bool {
 }
 
 pub(super) fn rewrite_aggregates(expr: &Expr, group_by: &[Expr], calls: &[AggCall]) -> Expr {
+    let slot = |index: usize| Expr::Slot {
+        index,
+        label: expr.to_string(),
+    };
     if let Some(i) = group_by.iter().position(|g| same_expr(g, expr)) {
-        return Expr::Column {
-            table: None,
-            name: format!("__g{i}"),
-        };
+        return slot(i);
     }
-    if let Expr::Function {
+    if let Some(call) = aggregate_call(expr) {
+        if let Some(i) = calls.iter().position(|c| *c == call) {
+            return slot(group_by.len() + i);
+        }
+    }
+    map_children(expr, &mut |e| Ok(rewrite_aggregates(e, group_by, calls)))
+        .unwrap_or_else(|_| expr.clone())
+}
+
+fn aggregate_call(expr: &Expr) -> Option<AggCall> {
+    let Expr::Function {
         name,
         args,
         distinct,
         star,
     } = expr
-    {
-        if has_aggregate_name(name) {
-            let func = match name.to_ascii_uppercase().as_str() {
-                "COUNT" => AggFunc::Count,
-                "SUM" => AggFunc::Sum,
-                "AVG" => AggFunc::Avg,
-                "MIN" => AggFunc::Min,
-                "MAX" => AggFunc::Max,
-                _ => unreachable!(),
-            };
-            let call = AggCall {
-                func,
-                arg: if *star { None } else { args.first().cloned() },
-                distinct: *distinct,
-            };
-            if let Some(i) = calls.iter().position(|c| *c == call) {
-                return Expr::Column {
-                    table: None,
-                    name: format!("__a{i}"),
-                };
-            }
-        }
-    }
-    match expr {
-        Expr::Unary { op, expr } => Expr::Unary {
-            op: *op,
-            expr: Box::new(rewrite_aggregates(expr, group_by, calls)),
-        },
-        Expr::Binary { op, left, right } => Expr::Binary {
-            op: *op,
-            left: Box::new(rewrite_aggregates(left, group_by, calls)),
-            right: Box::new(rewrite_aggregates(right, group_by, calls)),
-        },
-        Expr::Function {
-            name,
-            args,
-            distinct,
-            star,
-        } => Expr::Function {
-            name: name.clone(),
-            args: args
-                .iter()
-                .map(|a| rewrite_aggregates(a, group_by, calls))
-                .collect(),
-            distinct: *distinct,
-            star: *star,
-        },
-        Expr::IsNull { expr, negated } => Expr::IsNull {
-            expr: Box::new(rewrite_aggregates(expr, group_by, calls)),
-            negated: *negated,
-        },
-        Expr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => Expr::Between {
-            expr: Box::new(rewrite_aggregates(expr, group_by, calls)),
-            low: Box::new(rewrite_aggregates(low, group_by, calls)),
-            high: Box::new(rewrite_aggregates(high, group_by, calls)),
-            negated: *negated,
-        },
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => Expr::InList {
-            expr: Box::new(rewrite_aggregates(expr, group_by, calls)),
-            list: list
-                .iter()
-                .map(|e| rewrite_aggregates(e, group_by, calls))
-                .collect(),
-            negated: *negated,
-        },
-        Expr::Like {
-            expr,
-            pattern,
-            negated,
-        } => Expr::Like {
-            expr: Box::new(rewrite_aggregates(expr, group_by, calls)),
-            pattern: Box::new(rewrite_aggregates(pattern, group_by, calls)),
-            negated: *negated,
-        },
-        Expr::Case {
-            operand,
-            whens,
-            otherwise,
-        } => Expr::Case {
-            operand: operand
-                .as_ref()
-                .map(|o| Box::new(rewrite_aggregates(o, group_by, calls))),
-            whens: whens
-                .iter()
-                .map(|(a, b)| {
-                    (
-                        rewrite_aggregates(a, group_by, calls),
-                        rewrite_aggregates(b, group_by, calls),
-                    )
-                })
-                .collect(),
-            otherwise: otherwise
-                .as_ref()
-                .map(|o| Box::new(rewrite_aggregates(o, group_by, calls))),
-        },
-        Expr::Cast { expr, ty } => Expr::Cast {
-            expr: Box::new(rewrite_aggregates(expr, group_by, calls)),
-            ty: *ty,
-        },
-        other => other.clone(),
-    }
+    else {
+        return None;
+    };
+    let func = match name.to_ascii_uppercase().as_str() {
+        "COUNT" => AggFunc::Count,
+        "SUM" => AggFunc::Sum,
+        "AVG" => AggFunc::Avg,
+        "MIN" => AggFunc::Min,
+        "MAX" => AggFunc::Max,
+        _ => return None,
+    };
+    Some(AggCall {
+        func,
+        arg: if *star { None } else { args.first().cloned() },
+        distinct: *distinct,
+    })
 }
 
 pub(super) fn refs_of(expr: &Expr, schemas: &[Schema]) -> usize {
@@ -493,7 +407,7 @@ pub(super) fn refs_of(expr: &Expr, schemas: &[Schema]) -> usize {
     }
 }
 
-pub(super) fn contains_subquery(expr: &Expr) -> bool {
+pub(crate) fn contains_subquery(expr: &Expr) -> bool {
     match expr {
         Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::ScalarSubquery(_) => true,
         Expr::Unary { expr, .. } => contains_subquery(expr),
@@ -675,7 +589,7 @@ pub(super) fn find_eq(
     table: &TableSchema,
     col: &str,
     params: &[Value],
-) -> Option<Value> {
+) -> Option<(Expr, Value)> {
     for p in preds {
         if let Expr::Binary {
             op: BinaryOp::Eq,
@@ -685,12 +599,34 @@ pub(super) fn find_eq(
         {
             if let Some((c, v)) = column_literal(left, right, table, params) {
                 if c.eq_ignore_ascii_case(col) && matches_column(left, right, alias, col) {
-                    return Some(v);
+                    return Some((Expr::Literal(v.clone()), v));
                 }
             }
         }
     }
     None
+}
+
+/// The outer-query side of a `column = outer.column` probe.
+pub(super) fn find_probe(
+    probes: &[Expr],
+    alias: &str,
+    table: &TableSchema,
+    col: &str,
+) -> Option<Expr> {
+    let is_col = |e: &Expr| match e {
+        Expr::Column { table: t, name } => {
+            name.eq_ignore_ascii_case(col)
+                && table.column_index(name).is_some()
+                && t.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(alias))
+        }
+        _ => false,
+    };
+    probes.iter().find_map(|p| match p {
+        Expr::Binary { left, right, .. } if is_col(left) => Some((**right).clone()),
+        Expr::Binary { left, right, .. } if is_col(right) => Some((**left).clone()),
+        _ => None,
+    })
 }
 
 pub(super) fn matches_column(a: &Expr, b: &Expr, alias: &str, col: &str) -> bool {
@@ -708,29 +644,72 @@ pub(super) fn matches_column(a: &Expr, b: &Expr, alias: &str, col: &str) -> bool
     false
 }
 
+/// Inclusive literal bounds that the predicates put on a column. Written as
+/// `column op literal` or mirrored.
 pub(super) fn find_range(
     preds: &[Expr],
     alias: &str,
     table: &TableSchema,
     col: &str,
     params: &[Value],
-) -> Option<(Value, f64)> {
+) -> (Option<Value>, Option<Value>) {
+    let is_col = |e: &Expr| match e {
+        Expr::Column { table: t, name } => {
+            name.eq_ignore_ascii_case(col)
+                && table.column_index(name).is_some()
+                && t.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(alias))
+        }
+        _ => false,
+    };
+    let literal = |e: &Expr| literal_value(e, params).filter(|v| !v.is_null());
+    let mut lower: Option<Value> = None;
+    let mut upper: Option<Value> = None;
+    let mut raise = |v: Value| {
+        if lower.as_ref().is_none_or(|l| v > *l) {
+            lower = Some(v);
+        }
+    };
+    let mut cap = |v: Value| {
+        if upper.as_ref().is_none_or(|u| v < *u) {
+            upper = Some(v);
+        }
+    };
     for p in preds {
-        if let Expr::Binary {
-            op: op @ (BinaryOp::Gt | BinaryOp::Ge),
-            left,
-            right,
-        } = p
-        {
-            if let Some((c, v)) = column_literal(left, right, table, params) {
-                if c.eq_ignore_ascii_case(col) && matches_column(left, right, alias, col) {
-                    let _ = op;
-                    return Some((v, 0.333));
+        match p {
+            Expr::Binary { op, left, right } => {
+                let (value, mirrored) = if is_col(left) {
+                    (literal(right), false)
+                } else if is_col(right) {
+                    (literal(left), true)
+                } else {
+                    continue;
+                };
+                let Some(v) = value else { continue };
+                match (op, mirrored) {
+                    (BinaryOp::Gt | BinaryOp::Ge, false) | (BinaryOp::Lt | BinaryOp::Le, true) => {
+                        raise(v)
+                    }
+                    (BinaryOp::Lt | BinaryOp::Le, false) | (BinaryOp::Gt | BinaryOp::Ge, true) => {
+                        cap(v)
+                    }
+                    _ => {}
                 }
             }
+            Expr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if is_col(expr) => {
+                if let (Some(lo), Some(hi)) = (literal(low), literal(high)) {
+                    raise(lo);
+                    cap(hi);
+                }
+            }
+            _ => {}
         }
     }
-    None
+    (lower, upper)
 }
 
 pub(super) fn condition_for(
@@ -755,6 +734,14 @@ pub(super) fn literal_value(expr: &Expr, params: &[Value]) -> Option<Value> {
         Expr::Literal(v) => Some(v.clone()),
         Expr::Parameter(i) => params.get(*i).cloned(),
         Expr::Cast { expr, ty } => literal_value(expr, params).and_then(|v| ty.cast(&v).ok()),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            expr,
+        } => match literal_value(expr, params)? {
+            Value::Integer(i) => i.checked_neg().map(Value::Integer),
+            Value::Real(r) => Some(Value::Real(-r)),
+            _ => None,
+        },
         _ => None,
     }
 }

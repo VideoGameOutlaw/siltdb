@@ -2,6 +2,9 @@ use crate::error::{DbError, DbResult};
 use std::cmp::Ordering;
 use std::fmt;
 
+/// 2^63, the first real number past the integer range.
+pub(crate) const TWO63: f64 = 9_223_372_036_854_775_808.0;
+
 #[derive(Clone, Debug)]
 pub enum Value {
     Null,
@@ -57,6 +60,27 @@ impl DataType {
         )
     }
 
+    /// Conversion applied when a value is stored in a column. Unlike `CAST` it
+    /// refuses to lose information: a fractional or out-of-range number does
+    /// not silently become a different integer.
+    pub fn assign(self, value: Value) -> DbResult<Value> {
+        match (self, &value) {
+            (DataType::Integer, Value::Integer(_))
+            | (DataType::Real, Value::Real(_))
+            | (DataType::Text, Value::Text(_)) => Ok(value),
+            (DataType::Integer, Value::Real(r)) => {
+                let exact = r.fract() == 0.0 && (-TWO63..TWO63).contains(r);
+                if !exact {
+                    return Err(DbError::Runtime(format!(
+                        "cannot store {r} in an INTEGER column without losing precision"
+                    )));
+                }
+                Ok(Value::Integer(*r as i64))
+            }
+            _ => self.cast(&value),
+        }
+    }
+
     pub fn cast(self, value: &Value) -> DbResult<Value> {
         if value.is_null() {
             return Ok(Value::Null);
@@ -73,11 +97,9 @@ impl DataType {
             (DataType::Real, Value::Real(r)) => Ok(Value::Real(*r)),
             (DataType::Real, Value::Integer(i)) => Ok(Value::Real(*i as f64)),
             (DataType::Real, Value::Boolean(b)) => Ok(Value::Real(*b as i64 as f64)),
-            (DataType::Real, Value::Text(s)) => s
-                .trim()
-                .parse::<f64>()
+            (DataType::Real, Value::Text(s)) => parse_real(s)
                 .map(Value::Real)
-                .map_err(|_| DbError::Runtime(format!("cannot cast {s:?} to REAL"))),
+                .ok_or_else(|| DbError::Runtime(format!("cannot cast {s:?} to REAL"))),
             (DataType::Text, Value::Text(s)) => Ok(Value::Text(s.clone())),
             (DataType::Text, other) => Ok(Value::Text(other.to_string())),
             (DataType::Boolean, Value::Boolean(b)) => Ok(Value::Boolean(*b)),
@@ -97,6 +119,17 @@ impl DataType {
             ))),
         }
     }
+}
+
+/// Parse a decimal number. Unlike `f64::from_str` this rejects `nan` and `inf`.
+pub(crate) fn parse_real(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.bytes()
+        .any(|b| b.is_ascii_alphabetic() && !b.eq_ignore_ascii_case(&b'e'))
+    {
+        return None;
+    }
+    s.parse().ok()
 }
 
 impl fmt::Display for DataType {
@@ -187,6 +220,17 @@ impl Value {
         }
     }
 
+    /// Length of the bytes `encode_into` appends.
+    pub fn encoded_len(&self) -> usize {
+        match self {
+            Value::Null => 1,
+            Value::Integer(_) | Value::Real(_) => 9,
+            Value::Text(s) => 5 + s.len(),
+            Value::Boolean(_) => 2,
+            Value::Blob(b) => 5 + b.len(),
+        }
+    }
+
     pub fn encode_into(&self, out: &mut Vec<u8>) {
         match self {
             Value::Null => out.push(0),
@@ -212,6 +256,33 @@ impl Value {
                 out.extend_from_slice(&(b.len() as u32).to_le_bytes());
                 out.extend_from_slice(b);
             }
+        }
+    }
+
+    /// Compare the encoded value at `pos` with `other` and step over it. Uses
+    /// the same total order as `Ord`.
+    pub fn compare_encoded(data: &[u8], pos: &mut usize, other: &Value) -> DbResult<Ordering> {
+        let bytes_at = |pos: usize| -> DbResult<&[u8]> {
+            let len = u32::from_le_bytes(take::<4>(data, &mut pos.clone())?) as usize;
+            data.get(pos + 4..pos + 4 + len)
+                .ok_or_else(|| DbError::Corrupted("truncated value".into()))
+        };
+        match (data.get(*pos), other) {
+            (Some(1), Value::Integer(b)) => {
+                *pos += 1;
+                Ok(i64::from_le_bytes(take::<8>(data, pos)?).cmp(b))
+            }
+            (Some(3), Value::Text(b)) => {
+                let a = bytes_at(*pos + 1)?;
+                *pos += 5 + a.len();
+                Ok(a.cmp(b.as_bytes()))
+            }
+            (Some(5), Value::Blob(b)) => {
+                let a = bytes_at(*pos + 1)?;
+                *pos += 5 + a.len();
+                Ok(a.cmp(&b[..]))
+            }
+            _ => Ok(Value::decode(data, pos)?.cmp(other)),
         }
     }
 
@@ -264,10 +335,13 @@ impl Value {
             Value::Null => "NULL".into(),
             Value::Integer(i) => i.to_string(),
             Value::Real(r) => {
-                if r.is_finite() {
-                    format!("{r:?}")
-                } else {
+                if r.is_nan() {
                     "NULL".into()
+                } else if r.is_infinite() {
+                    // Reads back as infinity.
+                    if *r > 0.0 { "9e999" } else { "-9e999" }.into()
+                } else {
+                    format!("{r:?}")
                 }
             }
             Value::Text(s) => format!("'{}'", s.replace('\'', "''")),
@@ -316,7 +390,6 @@ pub fn hash_key(value: &Value) -> Vec<u8> {
             out.extend_from_slice(&(*b as i64).to_le_bytes());
         }
         Value::Real(r) => {
-            const TWO63: f64 = 9_223_372_036_854_775_808.0;
             if r.is_nan() {
                 out.push(2);
                 out.extend_from_slice(&f64::NAN.to_bits().to_le_bytes());
@@ -394,7 +467,6 @@ fn cmp_int_real(i: i64, r: f64) -> Ordering {
         return Ordering::Greater;
     }
     // 2^63 is not representable as i64; use the boundary carefully.
-    const TWO63: f64 = 9_223_372_036_854_775_808.0;
     if r >= TWO63 {
         return Ordering::Less;
     }

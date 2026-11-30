@@ -1,46 +1,61 @@
-use crate::error::{DbError, DbResult};
 use crate::storage::heap::Rid;
 use crate::types::Value;
+
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowRef {
     Stored(Rid),
-    Local(i64),
+    Local(u64),
 }
 
 #[derive(Clone, Debug)]
 pub struct TableRow {
     pub reference: RowRef,
+    /// `(xmin, xmax)` of the stored version when it was read.
+    pub version: (u64, u64),
     pub values: Vec<Value>,
 }
 
+/// Pending change to a committed row.
 #[derive(Clone, Debug)]
-pub enum WriteOp {
-    Insert {
-        table: String,
-        local_id: i64,
-        values: Vec<Value>,
-    },
-    Update {
-        table: String,
-        rid: Rid,
-        expect_xmin: u64,
-        expect_xmax: u64,
-        values: Vec<Value>,
-    },
-    Delete {
-        table: String,
-        rid: Rid,
-        expect_xmin: u64,
-        expect_xmax: u64,
-    },
+pub struct StoredWrite {
+    /// Version the transaction read; commit fails if it has moved on.
+    pub expect: (u64, u64),
+    /// New contents, or `None` for a delete.
+    pub values: Option<Vec<Value>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct TableWrites {
+    pub stored: BTreeMap<Rid, StoredWrite>,
+    pub inserts: BTreeMap<u64, Vec<Value>>,
+}
+
+impl TableWrites {
+    /// Rows this transaction would leave behind, other than untouched ones.
+    pub fn new_rows(&self) -> impl Iterator<Item = &Vec<Value>> {
+        self.stored
+            .values()
+            .filter_map(|w| w.values.as_ref())
+            .chain(self.inserts.values())
+    }
+}
+
+enum Undo {
+    Stored(String, Rid, Option<StoredWrite>),
+    Insert(String, u64, Option<Vec<Value>>),
+}
+
+/// A transaction's buffered writes, kept per table and keyed by row, so reads
+/// can overlay them without scanning the whole write set.
 pub struct TxnState {
     pub snapshot: u64,
     pub explicit: bool,
-    pub writes: Vec<WriteOp>,
-    next_local: i64,
+    tables: BTreeMap<String, TableWrites>,
+    next_local: u64,
+    /// Previous values, newest last, since the current statement began.
+    undo: Vec<Undo>,
 }
 
 impl TxnState {
@@ -48,173 +63,94 @@ impl TxnState {
         TxnState {
             snapshot,
             explicit,
-            writes: Vec::new(),
-            next_local: -1,
+            tables: BTreeMap::new(),
+            next_local: 1,
+            undo: Vec::new(),
         }
     }
 
-    pub fn insert(&mut self, table: &str, values: Vec<Value>) -> i64 {
-        let id = self.next_local;
-        self.next_local -= 1;
-        self.writes.push(WriteOp::Insert {
-            table: table.to_string(),
-            local_id: id,
-            values,
-        });
-        id
+    pub fn writes(&self, table: &str) -> Option<&TableWrites> {
+        self.tables.get(table)
     }
 
-    pub fn update_stored(
-        &mut self,
-        table: &str,
-        rid: Rid,
-        xmin: u64,
-        xmax: u64,
-        values: Vec<Value>,
-    ) -> DbResult<()> {
-        if let Some(op) = self.writes.iter_mut().find(|w| match w {
-            WriteOp::Update {
-                table: t, rid: r, ..
-            }
-            | WriteOp::Delete {
-                table: t, rid: r, ..
-            } => t == table && *r == rid,
-            _ => false,
-        }) {
-            match op {
-                WriteOp::Update { values: v, .. } => *v = values,
-                WriteOp::Delete { .. } => {
-                    return Err(DbError::Internal("update of deleted row".into()))
-                }
-                _ => unreachable!(),
-            }
-            return Ok(());
-        }
-        self.writes.push(WriteOp::Update {
-            table: table.to_string(),
-            rid,
-            expect_xmin: xmin,
-            expect_xmax: xmax,
-            values,
-        });
-        Ok(())
+    pub fn all_writes(&self) -> &BTreeMap<String, TableWrites> {
+        &self.tables
     }
 
-    pub fn delete_stored(&mut self, table: &str, rid: Rid, xmin: u64, xmax: u64) {
-        if let Some(op) = self.writes.iter_mut().find(|w| match w {
-            WriteOp::Update {
-                table: t, rid: r, ..
-            }
-            | WriteOp::Delete {
-                table: t, rid: r, ..
-            } => t == table && *r == rid,
-            _ => false,
-        }) {
-            *op = WriteOp::Delete {
-                table: table.to_string(),
-                rid,
-                expect_xmin: xmin,
-                expect_xmax: xmax,
-            };
-            return;
-        }
-        self.writes.push(WriteOp::Delete {
-            table: table.to_string(),
-            rid,
-            expect_xmin: xmin,
-            expect_xmax: xmax,
-        });
+    pub fn take_writes(&mut self) -> BTreeMap<String, TableWrites> {
+        self.undo.clear();
+        std::mem::take(&mut self.tables)
     }
 
-    pub fn update_local(&mut self, local_id: i64, values: Vec<Value>) -> DbResult<()> {
-        for w in &mut self.writes {
-            if let WriteOp::Insert {
-                local_id: id,
-                values: v,
-                ..
-            } = w
-            {
-                if *id == local_id {
-                    *v = values;
-                    return Ok(());
-                }
-            }
-        }
-        Err(DbError::Internal("update of missing local row".into()))
-    }
-
-    pub fn delete_local(&mut self, local_id: i64) {
-        self.writes
-            .retain(|w| !matches!(w, WriteOp::Insert { local_id: id, .. } if *id == local_id));
-    }
-
-    pub fn stored_op(&self, table: &str, rid: Rid) -> Option<&WriteOp> {
-        self.writes.iter().find(|w| match w {
-            WriteOp::Update {
-                table: t, rid: r, ..
-            }
-            | WriteOp::Delete {
-                table: t, rid: r, ..
-            } => t == table && *r == rid,
-            _ => false,
-        })
-    }
-
-    pub fn local_op(&self, id: i64) -> Option<&WriteOp> {
-        self.writes
-            .iter()
-            .find(|w| matches!(w, WriteOp::Insert { local_id, .. } if *local_id == id))
-    }
-
-    pub fn inserts_for(&self, table: &str) -> Vec<(i64, Vec<Value>)> {
-        self.writes
-            .iter()
-            .filter_map(|w| match w {
-                WriteOp::Insert {
-                    table: t,
-                    local_id,
-                    values,
-                } if t == table => Some((*local_id, values.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn updates_for(&self, table: &str) -> Vec<(Rid, Vec<Value>)> {
-        self.writes
-            .iter()
-            .filter_map(|w| match w {
-                WriteOp::Update {
-                    table: t,
-                    rid,
-                    values,
-                    ..
-                } if t == table => Some((*rid, values.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    pub fn deletes_for(&self, table: &str) -> Vec<Rid> {
-        self.writes
-            .iter()
-            .filter_map(|w| match w {
-                WriteOp::Delete { table: t, rid, .. } if t == table => Some(*rid),
-                _ => None,
-            })
-            .collect()
+    pub fn put_writes(&mut self, writes: BTreeMap<String, TableWrites>) {
+        self.tables = writes;
     }
 
     pub fn is_empty(&self) -> bool {
-        self.writes.is_empty()
+        self.tables
+            .values()
+            .all(|t| t.stored.is_empty() && t.inserts.is_empty())
     }
 
-    pub fn savepoint(&self) -> (usize, i64) {
-        (self.writes.len(), self.next_local)
+    fn table_mut(&mut self, table: &str) -> &mut TableWrites {
+        if !self.tables.contains_key(table) {
+            self.tables
+                .insert(table.to_string(), TableWrites::default());
+        }
+        self.tables.get_mut(table).expect("just inserted")
     }
 
-    pub fn restore(&mut self, savepoint: (usize, i64)) {
-        self.writes.truncate(savepoint.0);
-        self.next_local = savepoint.1;
+    pub fn insert(&mut self, table: &str, values: Vec<Value>) {
+        let id = self.next_local;
+        self.next_local += 1;
+        self.undo.push(Undo::Insert(table.to_string(), id, None));
+        self.table_mut(table).inserts.insert(id, values);
+    }
+
+    /// Buffer new contents (`Some`) or a delete (`None`) for a row.
+    pub fn write(&mut self, table: &str, row: &TableRow, values: Option<Vec<Value>>) {
+        match row.reference {
+            RowRef::Stored(rid) => {
+                let writes = self.table_mut(table);
+                let old = writes.stored.remove(&rid);
+                let expect = old.as_ref().map_or(row.version, |w| w.expect);
+                writes.stored.insert(rid, StoredWrite { expect, values });
+                self.undo.push(Undo::Stored(table.to_string(), rid, old));
+            }
+            RowRef::Local(id) => {
+                let writes = self.table_mut(table);
+                let old = writes.inserts.remove(&id);
+                if let Some(v) = values {
+                    writes.inserts.insert(id, v);
+                }
+                self.undo.push(Undo::Insert(table.to_string(), id, old));
+            }
+        }
+    }
+
+    /// Begin a statement: everything from here on can be undone by `rollback_statement`.
+    pub fn begin_statement(&mut self) {
+        self.undo.clear();
+    }
+
+    pub fn rollback_statement(&mut self) {
+        while let Some(undo) = self.undo.pop() {
+            match undo {
+                Undo::Stored(table, rid, old) => {
+                    let map = &mut self.table_mut(&table).stored;
+                    match old {
+                        Some(w) => map.insert(rid, w),
+                        None => map.remove(&rid),
+                    };
+                }
+                Undo::Insert(table, id, old) => {
+                    let map = &mut self.table_mut(&table).inserts;
+                    match old {
+                        Some(v) => map.insert(id, v),
+                        None => map.remove(&id),
+                    };
+                }
+            }
+        }
     }
 }

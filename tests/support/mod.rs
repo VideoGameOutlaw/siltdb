@@ -449,6 +449,7 @@ impl Reference {
         agg: &[(AggCall, Value)],
     ) -> Result<Value, String> {
         match expr {
+            Expr::Slot { .. } => unreachable!("the parser never produces slots"),
             Expr::Literal(v) => Ok(v.clone()),
             Expr::Parameter(_) => Err("parameters not supported in reference".into()),
             Expr::Column { table, name } => {

@@ -1,9 +1,9 @@
-use crate::error::{DbError, DbResult};
+use crate::error::DbResult;
 use crate::storage::vfs::{OpenFlags, Vfs, VfsFile};
 use crate::types::{decode_row, encode_row, Value};
 
 use std::cmp::Ordering;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 const IN_MEMORY_RUN: usize = 4096;
@@ -29,24 +29,38 @@ pub fn sort_rows<V: Vfs>(
     let id = SORT_ID.fetch_add(1, AtomicOrdering::Relaxed);
     let prefix = format!("{base}.sort.{}.{}", std::process::id(), id);
     let mut runs = Vec::new();
+    let out = spill_and_merge(vfs, &prefix, entries, ascending, &mut runs);
+    for run in &runs {
+        let _ = vfs.remove(run);
+    }
+    out
+}
+
+fn spill_and_merge<V: Vfs>(
+    vfs: &V,
+    prefix: &str,
+    entries: Vec<SortEntry>,
+    ascending: &[bool],
+    runs: &mut Vec<String>,
+) -> DbResult<Vec<SortEntry>> {
     let mut chunk = entries;
     let mut index = 0usize;
     while chunk.len() > IN_MEMORY_RUN {
         let rest = chunk.split_off(IN_MEMORY_RUN);
         chunk.sort_by(|a, b| cmp_entries(a, b, ascending));
         let path = format!("{prefix}.{index}");
+        runs.push(path.clone());
         write_run(vfs, &path, &chunk)?;
-        runs.push(path);
         chunk = rest;
         index += 1;
     }
     chunk.sort_by(|a, b| cmp_entries(a, b, ascending));
     let path = format!("{prefix}.{index}");
+    runs.push(path.clone());
     write_run(vfs, &path, &chunk)?;
-    runs.push(path);
 
     let mut readers: Vec<Option<RunReader<V::File>>> = Vec::new();
-    for path in &runs {
+    for path in runs.iter() {
         let text = path.clone();
         let handle = vfs.open(&text, OpenFlags::read_write_create())?;
         readers.push(Some(RunReader::new(handle)));
@@ -82,9 +96,6 @@ pub fn sort_rows<V: Vfs>(
             None => None,
         };
     }
-    for run in &runs {
-        let _ = vfs.remove(run);
-    }
     Ok(out)
 }
 
@@ -104,7 +115,11 @@ fn cmp_entries(a: &SortEntry, b: &SortEntry, ascending: &[bool]) -> Ordering {
 }
 
 fn write_run<V: Vfs>(vfs: &V, path: &str, entries: &[SortEntry]) -> DbResult<()> {
-    let mut file = vfs.open(path, OpenFlags::read_write_create())?;
+    // A run is scratch: it is never synced, and a leftover from a dead process
+    // with the same id must not add rows to this one.
+    let _ = vfs.remove(path);
+    let mut file =
+        BufWriter::with_capacity(1 << 16, vfs.open(path, OpenFlags::read_write_create())?);
     for e in entries {
         let keys = encode_row(&e.keys);
         let row = encode_row(&e.row);
@@ -113,41 +128,40 @@ fn write_run<V: Vfs>(vfs: &V, path: &str, entries: &[SortEntry]) -> DbResult<()>
         file.write_all(&(row.len() as u32).to_le_bytes())?;
         file.write_all(&row)?;
     }
-    file.sync_all()?;
+    file.flush()?;
     Ok(())
 }
 
 struct RunReader<F: VfsFile> {
-    file: F,
+    file: BufReader<F>,
 }
 
 impl<F: VfsFile> RunReader<F> {
     fn new(file: F) -> Self {
-        RunReader { file }
+        RunReader {
+            file: BufReader::with_capacity(1 << 16, file),
+        }
     }
 
     fn next(&mut self) -> DbResult<Option<SortEntry>> {
-        let len = self.file.len()?;
-        let pos = self.file.stream_position()?;
-        if pos >= len {
-            return Ok(None);
+        let mut first = [0u8; 4];
+        match self.file.read(&mut first)? {
+            0 => return Ok(None),
+            n => self.file.read_exact(&mut first[n..])?,
         }
-        let mut buf4 = [0u8; 4];
-        if self.file.read(&mut buf4)? != 4 {
-            return Ok(None);
-        }
-        let klen = u32::from_le_bytes(buf4) as usize;
-        let mut keys = vec![0u8; klen];
-        self.file.read_exact(&mut keys)?;
-        if self.file.read(&mut buf4)? != 4 {
-            return Err(DbError::Corrupted("truncated sort run".into()));
-        }
-        let rlen = u32::from_le_bytes(buf4) as usize;
-        let mut row = vec![0u8; rlen];
-        self.file.read_exact(&mut row)?;
+        let keys = self.block(u32::from_le_bytes(first) as usize)?;
+        let mut len = [0u8; 4];
+        self.file.read_exact(&mut len)?;
+        let row = self.block(u32::from_le_bytes(len) as usize)?;
         Ok(Some(SortEntry {
             keys: decode_row(&keys)?,
             row: decode_row(&row)?,
         }))
+    }
+
+    fn block(&mut self, len: usize) -> DbResult<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        self.file.read_exact(&mut out)?;
+        Ok(out)
     }
 }

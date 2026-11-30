@@ -1,16 +1,20 @@
 #![allow(clippy::too_many_arguments)]
-use crate::engine::Database;
+use crate::engine::{Database, SubqueryResult};
 use crate::error::{DbError, DbResult};
+use crate::plan::bind::lookup;
 use crate::plan::Schema;
 use crate::sql::ast::{BinaryOp, Expr, UnaryOp};
 use crate::storage::vfs::Vfs;
-use crate::types::{sql_cmp, DataType, Truth, Value};
+use crate::types::{parse_real, sql_cmp, Truth, Value};
 
 use std::cmp::Ordering;
+use std::rc::Rc;
 
-pub struct Scope {
-    pub schema: Schema,
-    pub row: Vec<Value>,
+/// A row of an enclosing query, visible to a correlated subquery.
+#[derive(Clone, Copy)]
+pub struct Scope<'a> {
+    pub schema: &'a Schema,
+    pub row: &'a [Value],
 }
 
 pub fn eval<V: Vfs>(
@@ -18,7 +22,7 @@ pub fn eval<V: Vfs>(
     expr: &Expr,
     schema: &Schema,
     row: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     params: &[Value],
 ) -> DbResult<Value> {
     match expr {
@@ -27,7 +31,13 @@ pub fn eval<V: Vfs>(
             .get(*i)
             .cloned()
             .ok_or_else(|| DbError::Runtime(format!("missing parameter {}", i + 1))),
-        Expr::Column { table, name } => resolve_column(schema, row, table.as_deref(), name, outer),
+        Expr::Slot { index, label } => row
+            .get(*index)
+            .cloned()
+            .ok_or_else(|| DbError::Internal(format!("no value for column {label}"))),
+        Expr::Column { table, name } => {
+            resolve_column(db, schema, row, table.as_deref(), name, outer)
+        }
         Expr::Unary { op, expr } => {
             let v = eval(db, expr, schema, row, outer, params)?;
             match op {
@@ -35,7 +45,10 @@ pub fn eval<V: Vfs>(
                 UnaryOp::Neg => match v {
                     Value::Null => Ok(Value::Null),
                     other => match number(&other) {
-                        Some(Num::Int(i)) => Ok(Value::Integer(-i)),
+                        Some(Num::Int(i)) => Ok(match i.checked_neg() {
+                            Some(n) => Value::Integer(n),
+                            None => Value::Real(-(i as f64)),
+                        }),
                         Some(Num::Real(f)) => Ok(Value::Real(-f)),
                         None => Err(DbError::Runtime(format!(
                             "cannot negate {}",
@@ -46,9 +59,7 @@ pub fn eval<V: Vfs>(
                 UnaryOp::Plus => Ok(v),
             }
         }
-        Expr::Binary { op, left, right } => {
-            eval_binary(db, *op, left, right, schema, row, outer, params)
-        }
+        Expr::Binary { .. } => eval_binary(db, expr, schema, row, outer, params),
         Expr::Function {
             name,
             args,
@@ -90,7 +101,7 @@ pub fn eval<V: Vfs>(
             negated,
         } => {
             let v = eval(db, expr, schema, row, outer, params)?;
-            let mut saw_null = v.is_null();
+            let mut saw_null = v.is_null() && !list.is_empty();
             let mut found = false;
             for item in list {
                 let candidate = eval(db, item, schema, row, outer, params)?;
@@ -118,38 +129,21 @@ pub fn eval<V: Vfs>(
             negated,
         } => {
             let v = eval(db, expr, schema, row, outer, params)?;
-            let rows = run_subquery(db, query, params, schema, row, outer)?;
-            let mut saw_null = v.is_null();
-            let mut found = false;
-            for r in &rows {
-                let candidate = r.first().cloned().unwrap_or(Value::Null);
-                match sql_cmp(&v, &candidate) {
-                    Some(Ordering::Equal) => {
-                        found = true;
-                        break;
-                    }
-                    None => saw_null = true,
-                    _ => {}
-                }
-            }
-            let truth = if found {
-                Truth::True
-            } else if saw_null {
-                Truth::Unknown
-            } else {
-                Truth::False
-            };
+            let result = run_subquery(db, query, params, schema, row, outer)?;
+            one_column(db, query)?;
+            let truth = result.contains(&v);
             Ok(if *negated { truth.not() } else { truth }.to_value())
         }
         Expr::Exists { query, negated } => {
-            let rows = run_subquery(db, query, params, schema, row, outer)?;
-            Ok(Value::Boolean(rows.is_empty() == *negated))
+            let result = run_subquery(db, query, params, schema, row, outer)?;
+            Ok(Value::Boolean(result.rows.is_empty() == *negated))
         }
         Expr::ScalarSubquery(query) => {
-            let rows = run_subquery(db, query, params, schema, row, outer)?;
-            match rows.len() {
-                0 => Ok(Value::Null),
-                1 => Ok(rows[0].first().cloned().unwrap_or(Value::Null)),
+            let result = run_subquery(db, query, params, schema, row, outer)?;
+            one_column(db, query)?;
+            match &result.rows[..] {
+                [] => Ok(Value::Null),
+                [only] => Ok(only.first().cloned().unwrap_or(Value::Null)),
                 _ => Err(DbError::Runtime(
                     "scalar subquery returned more than one row".into(),
                 )),
@@ -162,14 +156,11 @@ pub fn eval<V: Vfs>(
         } => {
             let v = eval(db, expr, schema, row, outer, params)?;
             let p = eval(db, pattern, schema, row, outer, params)?;
-            match (&v, &p) {
-                (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                (Value::Text(s), Value::Text(pat)) => {
-                    let m = like_match(s, pat);
-                    Ok(Value::Boolean(m != *negated))
-                }
-                _ => Ok(Value::Boolean(*negated)),
+            if v.is_null() || p.is_null() {
+                return Ok(Value::Null);
             }
+            let m = like_match(&text_of(&v), &text_of(&p), None);
+            Ok(Value::Boolean(m != *negated))
         }
         Expr::Case {
             operand,
@@ -208,85 +199,84 @@ fn run_subquery<V: Vfs>(
     params: &[Value],
     schema: &Schema,
     row: &[Value],
-    outer: &[Scope],
-) -> DbResult<Vec<Vec<Value>>> {
+    outer: &[Scope<'_>],
+) -> DbResult<Rc<SubqueryResult>> {
     let mut scopes = Vec::with_capacity(outer.len() + 1);
-    scopes.push(Scope {
-        schema: schema.clone(),
-        row: row.to_vec(),
-    });
-    scopes.extend(outer.iter().map(|s| Scope {
-        schema: s.schema.clone(),
-        row: s.row.clone(),
-    }));
-    db.subquery_rows(query, params, &scopes)
+    scopes.push(Scope { schema, row });
+    scopes.extend_from_slice(outer);
+    db.subquery(query, params, &scopes)
 }
 
+fn one_column<V: Vfs>(db: &Database<V>, query: &crate::sql::ast::Select) -> DbResult<()> {
+    match db.subquery_width(query) {
+        Some(n) if n != 1 => Err(DbError::Runtime(format!(
+            "subquery used as a value returns {n} columns, expected 1"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Operator chains are left-deep. Walk down the left spine and combine on the
+/// way back up in a loop, so a long chain costs no stack.
 fn eval_binary<V: Vfs>(
     db: &mut Database<V>,
-    op: BinaryOp,
-    left: &Expr,
-    right: &Expr,
+    expr: &Expr,
     schema: &Schema,
     row: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     params: &[Value],
 ) -> DbResult<Value> {
-    if op == BinaryOp::And || op == BinaryOp::Or {
-        let l = eval(db, left, schema, row, outer, params)?;
-        let lt = l.truth();
-        if op == BinaryOp::And && lt == Truth::False {
-            return Ok(Value::Boolean(false));
-        }
-        if op == BinaryOp::Or && lt == Truth::True {
-            return Ok(Value::Boolean(true));
-        }
-        let r = eval(db, right, schema, row, outer, params)?;
-        let rt = r.truth();
-        let t = if op == BinaryOp::And {
-            lt.and(rt)
-        } else {
-            lt.or(rt)
-        };
-        return Ok(t.to_value());
+    let mut spine = Vec::new();
+    let mut lowest = expr;
+    while let Expr::Binary { op, left, right } = lowest {
+        spine.push((*op, &**right));
+        lowest = left;
     }
-    let l = eval(db, left, schema, row, outer, params)?;
-    let r = eval(db, right, schema, row, outer, params)?;
-    match op {
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            let cmp = sql_cmp(&l, &r);
-            let truth = match cmp {
-                None => Truth::Unknown,
-                Some(o) => {
-                    let ok = match op {
-                        BinaryOp::Eq => o == Ordering::Equal,
-                        BinaryOp::Ne => o != Ordering::Equal,
-                        BinaryOp::Lt => o == Ordering::Less,
-                        BinaryOp::Le => o != Ordering::Greater,
-                        BinaryOp::Gt => o == Ordering::Greater,
-                        BinaryOp::Ge => o != Ordering::Less,
-                        _ => unreachable!(),
-                    };
-                    if ok {
-                        Truth::True
-                    } else {
-                        Truth::False
-                    }
-                }
-            };
-            Ok(truth.to_value())
-        }
-        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-            arithmetic(op, &l, &r)
-        }
-        BinaryOp::Concat => {
-            if l.is_null() || r.is_null() {
-                Ok(Value::Null)
+    let mut value = eval(db, lowest, schema, row, outer, params)?;
+    for (op, right) in spine.into_iter().rev() {
+        if op == BinaryOp::And || op == BinaryOp::Or {
+            let l = value.truth();
+            let decided = if op == BinaryOp::And {
+                Truth::False
             } else {
-                Ok(Value::Text(format!("{}{}", text_of(&l), text_of(&r))))
+                Truth::True
+            };
+            if l == decided {
+                value = l.to_value();
+                continue;
             }
+            let r = eval(db, right, schema, row, outer, params)?.truth();
+            value = if op == BinaryOp::And {
+                l.and(r)
+            } else {
+                l.or(r)
+            }
+            .to_value();
+        } else {
+            let r = eval(db, right, schema, row, outer, params)?;
+            value = apply(op, &value, &r)?;
         }
-        _ => unreachable!(),
+    }
+    Ok(value)
+}
+
+fn apply(op: BinaryOp, l: &Value, r: &Value) -> DbResult<Value> {
+    let ordering = |accept: fn(Ordering) -> bool| {
+        Ok(match sql_cmp(l, r) {
+            None => Value::Null,
+            Some(o) => Value::Boolean(accept(o)),
+        })
+    };
+    match op {
+        BinaryOp::Eq => ordering(Ordering::is_eq),
+        BinaryOp::Ne => ordering(Ordering::is_ne),
+        BinaryOp::Lt => ordering(Ordering::is_lt),
+        BinaryOp::Le => ordering(Ordering::is_le),
+        BinaryOp::Gt => ordering(Ordering::is_gt),
+        BinaryOp::Ge => ordering(Ordering::is_ge),
+        BinaryOp::Concat if l.is_null() || r.is_null() => Ok(Value::Null),
+        BinaryOp::Concat => Ok(Value::Text(format!("{}{}", text_of(l), text_of(r)))),
+        _ => arithmetic(op, l, r),
     }
 }
 
@@ -312,7 +302,7 @@ fn number(v: &Value) -> Option<Num> {
             if let Ok(i) = s.trim().parse::<i64>() {
                 Some(Num::Int(i))
             } else {
-                s.trim().parse::<f64>().ok().map(Num::Real)
+                parse_real(s).map(Num::Real)
             }
         }
         _ => None,
@@ -343,7 +333,8 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> DbResult<Value> {
                 if y == 0 {
                     return Ok(Value::Null);
                 }
-                x.checked_rem(y).map(Value::Integer)
+                // i64::MIN % -1 overflows in hardware but is 0.
+                Some(Value::Integer(x.wrapping_rem(y)))
             }
             _ => unreachable!(),
         }
@@ -381,7 +372,11 @@ fn arithmetic(op: BinaryOp, l: &Value, r: &Value) -> DbResult<Value> {
             })
         }
     };
-    Ok(result)
+    // Infinity minus infinity and the like have no value.
+    Ok(match result {
+        Value::Real(r) if r.is_nan() => Value::Null,
+        other => other,
+    })
 }
 
 fn eval_function<V: Vfs>(
@@ -390,7 +385,7 @@ fn eval_function<V: Vfs>(
     args: &[Expr],
     schema: &Schema,
     row: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     params: &[Value],
 ) -> DbResult<Value> {
     let upper = name.to_ascii_uppercase();
@@ -429,7 +424,10 @@ fn eval_function<V: Vfs>(
             }
         }
         "ABS" => match number(vals.first().unwrap_or(&Value::Null)) {
-            Some(Num::Int(i)) => Ok(Value::Integer(i.abs())),
+            Some(Num::Int(i)) => i
+                .checked_abs()
+                .map(Value::Integer)
+                .ok_or_else(|| DbError::Runtime("integer overflow in ABS".into())),
             Some(Num::Real(f)) => Ok(Value::Real(f.abs())),
             None => Ok(Value::Null),
         },
@@ -457,31 +455,25 @@ fn eval_function<V: Vfs>(
             if vals.len() < 2 {
                 return Err(DbError::Runtime("SUBSTR needs at least 2 arguments".into()));
             }
-            let Value::Text(s) = &vals[0] else {
+            substr(&vals)
+        }
+        "LIKE_ESCAPE" => {
+            let [text, pattern, escape] = &vals[..] else {
+                return Err(DbError::Runtime("LIKE ... ESCAPE needs 3 operands".into()));
+            };
+            if vals.iter().any(Value::is_null) {
                 return Ok(Value::Null);
-            };
-            let Some(start) = vals[1].as_i64() else {
-                return Ok(Value::Null);
-            };
-            let chars: Vec<char> = s.chars().collect();
-            let start = if start > 0 {
-                (start - 1) as usize
-            } else if start < 0 {
-                (chars.len() as i64 + start).max(0) as usize
-            } else {
-                0
-            };
-            let len = if vals.len() >= 3 {
-                vals[2].as_i64().unwrap_or(0).max(0) as usize
-            } else {
-                chars.len().saturating_sub(start)
-            };
-            let end = (start + len).min(chars.len());
-            if start >= chars.len() {
-                Ok(Value::Text(String::new()))
-            } else {
-                Ok(Value::Text(chars[start..end].iter().collect()))
             }
+            let escape = text_of(escape);
+            let mut chars = escape.chars();
+            let (Some(c), None) = (chars.next(), chars.next()) else {
+                return Err(DbError::Runtime("ESCAPE must be a single character".into()));
+            };
+            Ok(Value::Boolean(like_match(
+                &text_of(text),
+                &text_of(pattern),
+                Some(c),
+            )))
         }
         "ROUND" => {
             let Some(Num::Real(f)) = number(vals.first().unwrap_or(&Value::Null)) else {
@@ -499,86 +491,112 @@ fn eval_function<V: Vfs>(
     }
 }
 
-fn resolve_column(
+/// SQL `substr`: 1-based, a negative start counts from the end, a negative
+/// length takes the characters before the start, and positions outside the
+/// string are skipped rather than clamped.
+fn substr(vals: &[Value]) -> DbResult<Value> {
+    if vals.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let s = text_of(&vals[0]);
+    let count = s.chars().count() as i128;
+    let (Some(start), len) = (vals[1].as_i64(), vals.get(2).map(Value::as_i64)) else {
+        return Ok(Value::Null);
+    };
+    let start = start as i128;
+    let len = match len {
+        Some(Some(n)) => Some(n as i128),
+        Some(None) => return Ok(Value::Null),
+        None => None,
+    };
+    // Half-open range over 0-based positions; it may reach outside the string.
+    let first = match start {
+        n if n > 0 => n - 1,
+        n if n < 0 => count + n,
+        _ => -1,
+    };
+    let (from, to) = match len {
+        None => (first, count),
+        Some(n) if n >= 0 => (first, first + n),
+        Some(n) => (first + n, first),
+    };
+    let from = from.clamp(0, count) as usize;
+    let to = to.clamp(0, count) as usize;
+    Ok(Value::Text(
+        s.chars().skip(from).take(to.saturating_sub(from)).collect(),
+    ))
+}
+
+fn resolve_column<V: Vfs>(
+    db: &Database<V>,
     schema: &Schema,
     row: &[Value],
     table: Option<&str>,
     name: &str,
-    outer: &[Scope],
+    outer: &[Scope<'_>],
 ) -> DbResult<Value> {
-    let mut matches = Vec::new();
-    for (i, c) in schema.cols.iter().enumerate() {
-        if c.name.eq_ignore_ascii_case(name)
-            && table
-                .map(|t| {
-                    c.table
-                        .as_deref()
-                        .is_some_and(|ct| ct.eq_ignore_ascii_case(t))
-                })
-                .unwrap_or(true)
-        {
-            matches.push(i);
-        }
+    if let Some(i) = lookup(schema, table, name)? {
+        return Ok(row.get(i).cloned().unwrap_or(Value::Null));
     }
-    if matches.len() > 1 {
-        return Err(DbError::Runtime(format!("ambiguous column {name}")));
-    }
-    if let Some(i) = matches.first() {
-        return Ok(row.get(*i).cloned().unwrap_or(Value::Null));
-    }
-    for scope in outer {
-        let mut found = Vec::new();
-        for (i, c) in scope.schema.cols.iter().enumerate() {
-            if c.name.eq_ignore_ascii_case(name)
-                && table
-                    .map(|t| {
-                        c.table
-                            .as_deref()
-                            .is_some_and(|ct| ct.eq_ignore_ascii_case(t))
-                    })
-                    .unwrap_or(true)
-            {
-                found.push(i);
-            }
-        }
-        if found.len() > 1 {
-            return Err(DbError::Runtime(format!("ambiguous outer column {name}")));
-        }
-        if let Some(i) = found.first() {
-            return Ok(scope.row.get(*i).cloned().unwrap_or(Value::Null));
+    for (k, scope) in outer.iter().enumerate() {
+        if let Some(i) = lookup(scope.schema, table, name)? {
+            let level = outer.len() - 1 - k;
+            db.outer_level.set(db.outer_level.get().min(level));
+            return Ok(scope.row.get(i).cloned().unwrap_or(Value::Null));
         }
     }
     Err(DbError::Runtime(format!("no such column: {name}")))
 }
 
-pub fn like_match(text: &str, pattern: &str) -> bool {
+/// Greedy wildcard match with a single backtrack point: O(text * pattern) time
+/// in the worst case and no allocation per position.
+pub fn like_match(text: &str, pattern: &str, escape: Option<char>) -> bool {
+    #[derive(Clone, Copy, PartialEq)]
+    enum P {
+        Any,
+        One,
+        Char(char),
+    }
+    let mut pat = Vec::new();
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        pat.push(match c {
+            c if Some(c) == escape => match chars.next() {
+                Some(next) => P::Char(next),
+                // A dangling escape matches nothing.
+                None => return false,
+            },
+            '%' => P::Any,
+            '_' => P::One,
+            c => P::Char(c),
+        });
+    }
     let t: Vec<char> = text.chars().collect();
-    let p: Vec<char> = pattern.chars().collect();
-    let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];
-    dp[0][0] = true;
-    for i in 0..p.len() {
-        if p[i] == '%' {
-            dp[i + 1][0] = dp[i][0];
-        }
-        for j in 0..t.len() {
-            dp[i + 1][j + 1] = match p[i] {
-                '%' => dp[i][j + 1] || dp[i + 1][j],
-                '_' => dp[i][j],
-                c => dp[i][j] && c == t[j],
-            };
+    let (mut i, mut j) = (0, 0);
+    let mut back: Option<(usize, usize)> = None;
+    while i < t.len() {
+        match pat.get(j) {
+            Some(P::Any) => {
+                back = Some((j, i));
+                j += 1;
+            }
+            Some(P::One) => {
+                i += 1;
+                j += 1;
+            }
+            Some(P::Char(c)) if *c == t[i] => {
+                i += 1;
+                j += 1;
+            }
+            _ => match back {
+                Some((bj, bi)) => {
+                    back = Some((bj, bi + 1));
+                    i = bi + 1;
+                    j = bj + 1;
+                }
+                None => return false,
+            },
         }
     }
-    dp[p.len()][t.len()]
-}
-
-pub fn compare_for_sort(a: &Value, b: &Value, asc: bool) -> Ordering {
-    let mut ord = a.cmp(b);
-    if !asc {
-        ord = ord.reverse();
-    }
-    ord
-}
-
-pub fn cast_to_column(value: Value, ty: DataType) -> DbResult<Value> {
-    ty.cast(&value)
+    pat[j..].iter().all(|p| *p == P::Any)
 }

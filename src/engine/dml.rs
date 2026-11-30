@@ -1,27 +1,29 @@
-use crate::catalog::{Catalog, IndexSchema, TableSchema};
-use crate::engine::txn::{RowRef, WriteOp};
+use crate::catalog::{IndexSchema, TableSchema};
+use crate::engine::txn::{TableRow, TableWrites};
 use crate::engine::{Database, QueryResult};
 use crate::error::{DbError, DbResult};
 use crate::exec::eval::eval;
+use crate::plan::bind::bind;
+use crate::plan::planner::plan_target;
 use crate::plan::Schema;
-use crate::sql::ast::{Delete, Insert, InsertSource, Update};
+use crate::sql::ast::{Delete, Expr, Insert, InsertSource, Update};
 use crate::sql::parser::parse_expression;
 use crate::storage::btree::BTree;
 use crate::storage::heap::{Heap, Rid};
 use crate::storage::store::Storage;
 use crate::storage::vfs::Vfs;
-use crate::types::{decode_row, encode_row, hash_row, truth_of, Value};
+use crate::types::{decode_row, encode_row, hash_row, truth_of, Truth, Value};
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub fn insert<V: Vfs>(
     db: &mut Database<V>,
     insert: &Insert,
     params: &[Value],
 ) -> DbResult<QueryResult> {
-    let (implicit, savepoint) = begin_write(db);
+    let implicit = begin_write(db);
     let result = insert_inner(db, insert, params);
-    finish(db, implicit, savepoint, result)
+    finish(db, implicit, result)
 }
 
 pub fn update<V: Vfs>(
@@ -29,9 +31,9 @@ pub fn update<V: Vfs>(
     update: &Update,
     params: &[Value],
 ) -> DbResult<QueryResult> {
-    let (implicit, savepoint) = begin_write(db);
+    let implicit = begin_write(db);
     let result = update_inner(db, update, params);
-    finish(db, implicit, savepoint, result)
+    finish(db, implicit, result)
 }
 
 pub fn delete<V: Vfs>(
@@ -39,49 +41,50 @@ pub fn delete<V: Vfs>(
     delete: &Delete,
     params: &[Value],
 ) -> DbResult<QueryResult> {
-    let (implicit, savepoint) = begin_write(db);
+    let implicit = begin_write(db);
     let result = delete_inner(db, delete, params);
-    finish(db, implicit, savepoint, result)
+    finish(db, implicit, result)
 }
 
-fn begin_write<V: Vfs>(db: &mut Database<V>) -> (Option<u64>, Option<(usize, i64)>) {
-    if let Some(id) = db.active_txn {
-        let sp = db.txns.get(&id).map(|t| t.savepoint());
-        (None, sp)
+/// Start a statement. Returns the id of the transaction opened for it, if it
+/// is not already inside one.
+fn begin_write<V: Vfs>(db: &mut Database<V>) -> Option<u64> {
+    let implicit = if db.active_txn.is_some() {
+        None
     } else {
         let id = db.new_txn(false);
         db.active_txn = Some(id);
-        (Some(id), None)
+        Some(id)
+    };
+    if let Some(txn) = db.current_txn_mut() {
+        txn.begin_statement();
     }
+    implicit
 }
 
 fn finish<V: Vfs>(
     db: &mut Database<V>,
     implicit: Option<u64>,
-    savepoint: Option<(usize, i64)>,
     result: DbResult<QueryResult>,
 ) -> DbResult<QueryResult> {
-    match result {
-        Ok(q) => {
-            if let Some(id) = implicit {
-                if let Err(e) = db.commit_transaction(id) {
-                    let _ = db.rollback_transaction(id);
-                    return Err(e);
-                }
-            }
-            Ok(q)
-        }
-        Err(e) => {
-            if let Some(id) = implicit {
+    let result = match (result, implicit) {
+        (Ok(q), Some(id)) => db.commit_transaction(id).map(|()| q),
+        (other, _) => other,
+    };
+    if result.is_err() {
+        match implicit {
+            Some(id) => {
                 let _ = db.rollback_transaction(id);
-            } else if let Some(sp) = savepoint {
+            }
+            // The transaction stays open, without this statement's effects.
+            None => {
                 if let Some(txn) = db.current_txn_mut() {
-                    txn.restore(sp);
+                    txn.rollback_statement();
                 }
             }
-            Err(e)
         }
     }
+    result
 }
 
 fn insert_inner<V: Vfs>(
@@ -139,36 +142,74 @@ fn insert_inner<V: Vfs>(
         }
     }
 
-    let schema = table_eval_schema(&table);
+    let checker = RowChecker::new(&table)?;
     let mut provided = vec![false; table.columns.len()];
     for t in &targets {
         provided[*t] = true;
     }
-    let mut count = 0;
+    let mut defaults = Vec::new();
+    for (i, col) in table.columns.iter().enumerate() {
+        if let Some(sql) = col.default_sql.as_ref().filter(|_| !provided[i]) {
+            defaults.push((i, parse_expression(sql)?));
+        }
+    }
+    let mut rows = Vec::with_capacity(source_rows.len());
     for source in source_rows {
         let mut row = vec![Value::Null; table.columns.len()];
         for (slot, value) in targets.iter().zip(source) {
             row[*slot] = value;
         }
-        for (i, col) in table.columns.iter().enumerate() {
-            if !provided[i] {
-                if let Some(default) = &col.default_sql {
-                    let expr = parse_expression(default)?;
-                    row[i] = eval(db, &expr, &Schema::new(), &[], &[], params)?;
-                }
-            }
+        for (i, expr) in &defaults {
+            row[*i] = eval(db, expr, &Schema::new(), &[], &[], &[])?;
         }
-        let row = validate_row(db, &table, row, &schema)?;
-        let txn = db
-            .current_txn_mut()
-            .ok_or_else(|| DbError::Internal("write without transaction".into()))?;
+        rows.push(checker.check(db, row)?);
+    }
+    let count = rows.len();
+    let txn = write_txn(db)?;
+    for row in rows {
         txn.insert(&table.name, row);
-        count += 1;
     }
     Ok(QueryResult {
         affected: count,
         ..Default::default()
     })
+}
+
+fn write_txn<V: Vfs>(db: &mut Database<V>) -> DbResult<&mut crate::engine::txn::TxnState> {
+    db.current_txn_mut()
+        .ok_or_else(|| DbError::Internal("write without transaction".into()))
+}
+
+/// Rows an UPDATE or DELETE applies to, found through an index when one fits.
+fn target_rows<V: Vfs>(
+    db: &mut Database<V>,
+    table: &TableSchema,
+    schema: &Schema,
+    filter: Option<&Expr>,
+    params: &[Value],
+) -> DbResult<Vec<TableRow>> {
+    let Some(filter) = filter else {
+        return db.scan_table(&table.name);
+    };
+    let index = plan_target(&db.catalog, &db.storage, table, Some(filter), params)?;
+    let rows = match index {
+        Some(i) => {
+            let mut prefix = Vec::with_capacity(i.prefix.len());
+            for e in &i.prefix {
+                prefix.push(eval(db, e, &Schema::new(), &[], &[], params)?);
+            }
+            db.scan_index(&i.index, &prefix, i.lower.as_ref(), i.upper.as_ref())?
+        }
+        None => db.scan_table(&table.name)?,
+    };
+    let filter = bind(filter, schema, &[])?;
+    let mut out = Vec::new();
+    for row in rows {
+        if truth_of(&eval(db, &filter, schema, &row.values, &[], params)?) {
+            out.push(row);
+        }
+    }
+    Ok(out)
 }
 
 fn update_inner<V: Vfs>(
@@ -178,43 +219,33 @@ fn update_inner<V: Vfs>(
 ) -> DbResult<QueryResult> {
     let table = db.table_schema(&update.table)?;
     let schema = table_eval_schema(&table);
-    let mut assignments = Vec::new();
+    let mut assignments: Vec<(usize, Expr)> = Vec::new();
     for (name, expr) in &update.assignments {
         let idx = table
             .column_index(name)
             .ok_or_else(|| DbError::Runtime(format!("no such column: {}", name)))?;
-        assignments.push((idx, expr.clone()));
-    }
-    let rows = db.scan_table(&table.name)?;
-    let mut count = 0;
-    for row in rows {
-        if let Some(filter) = &update.filter {
-            if !truth_of(&eval(db, filter, &schema, &row.values, &[], params)?) {
-                continue;
-            }
+        if assignments.iter().any(|(i, _)| *i == idx) {
+            return Err(DbError::Runtime(format!("column {name} is assigned twice")));
         }
+        assignments.push((idx, bind(expr, &schema, &[])?));
+    }
+    let checker = RowChecker::new(&table)?;
+    let rows = target_rows(db, &table, &schema, update.filter.as_ref(), params)?;
+    // Compute every new row before buffering any of them: a subquery in the
+    // statement must not see half of its own effects.
+    let mut changes = Vec::with_capacity(rows.len());
+    for row in rows {
         let mut values = row.values.clone();
         for (idx, expr) in &assignments {
-            let v = eval(db, expr, &schema, &row.values, &[], params)?;
-            values[*idx] = v;
+            values[*idx] = eval(db, expr, &schema, &row.values, &[], params)?;
         }
-        let values = validate_row(db, &table, values, &schema)?;
-        match row.reference {
-            RowRef::Stored(rid) => {
-                let rec = db.heap_of(&table.name)?.read(&db.storage, rid)?;
-                let txn = db
-                    .current_txn_mut()
-                    .ok_or_else(|| DbError::Internal("write without transaction".into()))?;
-                txn.update_stored(&table.name, rid, rec.xmin, rec.xmax, values)?;
-            }
-            RowRef::Local(id) => {
-                let txn = db
-                    .current_txn_mut()
-                    .ok_or_else(|| DbError::Internal("write without transaction".into()))?;
-                txn.update_local(id, values)?;
-            }
-        }
-        count += 1;
+        let values = checker.check(db, values)?;
+        changes.push((row, values));
+    }
+    let count = changes.len();
+    let txn = write_txn(db)?;
+    for (row, values) in changes {
+        txn.write(&table.name, &row, Some(values));
     }
     Ok(QueryResult {
         affected: count,
@@ -229,33 +260,13 @@ fn delete_inner<V: Vfs>(
 ) -> DbResult<QueryResult> {
     let table = db.table_schema(&delete.table)?;
     let schema = table_eval_schema(&table);
-    let rows = db.scan_table(&table.name)?;
-    let mut count = 0;
-    for row in rows {
-        if let Some(filter) = &delete.filter {
-            if !truth_of(&eval(db, filter, &schema, &row.values, &[], params)?) {
-                continue;
-            }
-        }
-        match row.reference {
-            RowRef::Stored(rid) => {
-                let rec = db.heap_of(&table.name)?.read(&db.storage, rid)?;
-                let txn = db
-                    .current_txn_mut()
-                    .ok_or_else(|| DbError::Internal("write without transaction".into()))?;
-                txn.delete_stored(&table.name, rid, rec.xmin, rec.xmax);
-            }
-            RowRef::Local(id) => {
-                let txn = db
-                    .current_txn_mut()
-                    .ok_or_else(|| DbError::Internal("write without transaction".into()))?;
-                txn.delete_local(id);
-            }
-        }
-        count += 1;
+    let rows = target_rows(db, &table, &schema, delete.filter.as_ref(), params)?;
+    let txn = write_txn(db)?;
+    for row in &rows {
+        txn.write(&table.name, row, None);
     }
     Ok(QueryResult {
-        affected: count,
+        affected: rows.len(),
         ..Default::default()
     })
 }
@@ -274,231 +285,290 @@ fn table_eval_schema(table: &TableSchema) -> Schema {
     }
 }
 
-fn validate_row<V: Vfs>(
-    db: &mut Database<V>,
-    table: &TableSchema,
-    mut values: Vec<Value>,
-    schema: &Schema,
-) -> DbResult<Vec<Value>> {
-    if values.len() != table.columns.len() {
-        return Err(DbError::Runtime(format!(
-            "row has {} values, expected {}",
-            values.len(),
-            table.columns.len()
-        )));
+/// Column coercion, NOT NULL and CHECK, prepared once per statement.
+struct RowChecker<'a> {
+    table: &'a TableSchema,
+    schema: Schema,
+    checks: Vec<(Expr, &'a str)>,
+}
+
+impl<'a> RowChecker<'a> {
+    fn new(table: &'a TableSchema) -> DbResult<Self> {
+        let schema = table_eval_schema(table);
+        let mut checks = Vec::new();
+        for sql in &table.checks {
+            let expr = bind(&parse_expression(sql)?, &schema, &[])?;
+            checks.push((expr, sql.as_str()));
+        }
+        Ok(RowChecker {
+            table,
+            schema,
+            checks,
+        })
     }
-    for (i, col) in table.columns.iter().enumerate() {
-        if values[i].is_null() {
-            if col.not_null {
+
+    fn check<V: Vfs>(&self, db: &mut Database<V>, mut values: Vec<Value>) -> DbResult<Vec<Value>> {
+        for (value, col) in values.iter_mut().zip(&self.table.columns) {
+            if !value.is_null() {
+                *value = col.ty.assign(std::mem::replace(value, Value::Null))?;
+            } else if col.not_null {
                 return Err(DbError::ConstraintViolation(format!(
                     "column {} may not be NULL",
                     col.name
                 )));
             }
-        } else {
-            values[i] = crate::exec::eval::cast_to_column(values[i].clone(), col.ty)?;
         }
-    }
-    for idx in &table.indexes {
-        if idx.primary {
-            for c in &idx.columns {
-                let i = table.column_index(c).unwrap_or(0);
-                if values[i].is_null() {
-                    return Err(DbError::ConstraintViolation(format!(
-                        "primary key column {c} may not be NULL"
-                    )));
-                }
+        for (expr, sql) in &self.checks {
+            let result = eval(db, expr, &self.schema, &values, &[], &[])?;
+            if result.truth() == Truth::False {
+                return Err(DbError::ConstraintViolation(format!(
+                    "CHECK ({sql}) failed"
+                )));
             }
         }
+        Ok(values)
     }
-    for check in &table.checks {
-        let expr = parse_expression(check)?;
-        let result = eval(db, &expr, schema, &values, &[], &[])?;
-        if result.truth() == crate::types::Truth::False {
-            return Err(DbError::ConstraintViolation(format!(
-                "CHECK ({check}) failed"
-            )));
-        }
-    }
-    Ok(values)
 }
 
 pub(crate) fn commit_transaction<V: Vfs>(db: &mut Database<V>, id: u64) -> DbResult<()> {
     let Some(txn) = db.txns.get(&id) else {
         return Err(DbError::Runtime(format!("no transaction {id}")));
     };
-    if txn.writes.is_empty() {
+    if txn.is_empty() {
         db.txns.remove(&id);
         return Ok(());
     }
     validate_transaction(db, id)?;
-    let writes = db
-        .txns
-        .get(&id)
-        .map(|t| t.writes.clone())
-        .unwrap_or_default();
-    let catalog = db.catalog.clone();
+    let Some(txn) = db.txns.get_mut(&id) else {
+        return Err(DbError::Internal("transaction disappeared".into()));
+    };
+    let writes = txn.take_writes();
     let cts = db.storage.take_cts();
-    db.storage
-        .commit_apply(cts, |storage| apply_writes(storage, &catalog, cts, &writes))?;
+    let catalog = &db.catalog;
+    let applied = db.storage.commit_apply(cts, |storage| {
+        for (name, tw) in &writes {
+            let table = catalog
+                .table(name)
+                .ok_or_else(|| DbError::Corrupted("missing table".into()))?;
+            apply_writes(storage, table, cts, tw)?;
+        }
+        Ok(())
+    });
+    if let Err(e) = applied {
+        if let Some(txn) = db.txns.get_mut(&id) {
+            txn.put_writes(writes);
+        }
+        return Err(e);
+    }
     db.txns.remove(&id);
-    db.storage.maybe_checkpoint()?;
+    db.storage.checkpoint_if_needed();
     Ok(())
 }
 
+/// Conflict, uniqueness and foreign-key checks for the rows this transaction
+/// touched. Untouched rows satisfied their constraints when they were
+/// committed, so they are only consulted through the index or a scan.
 fn validate_transaction<V: Vfs>(db: &Database<V>, id: u64) -> DbResult<()> {
     let txn = db
         .txns
         .get(&id)
         .ok_or_else(|| DbError::Runtime(format!("no transaction {id}")))?;
-    for op in &txn.writes {
-        if let WriteOp::Update {
-            table,
-            rid,
-            expect_xmin,
-            expect_xmax,
-            ..
-        }
-        | WriteOp::Delete {
-            table,
-            rid,
-            expect_xmin,
-            expect_xmax,
-            ..
-        } = op
-        {
-            let heap = db.heap_of(table)?;
+    for (name, tw) in txn.all_writes() {
+        let heap = Heap::from_meta(table_of(db, name)?.heap_meta);
+        for (rid, w) in &tw.stored {
             let rec = heap.read(&db.storage, *rid)?;
-            if rec.xmin != *expect_xmin || rec.xmax != *expect_xmax || rec.xmax != 0 {
+            if (rec.xmin, rec.xmax) != w.expect || rec.xmax != 0 {
                 return Err(DbError::SerializationFailure);
             }
         }
     }
-
-    for table in db.catalog.tables.values() {
-        let rows = db.scan_table_latest(&table.name)?;
-        for idx in &table.indexes {
-            if !idx.unique {
-                continue;
-            }
-            let mut seen: HashSet<Vec<u8>> = HashSet::new();
-            for row in &rows {
-                let Some(key) = index_key(table, idx, &row.values) else {
-                    continue;
-                };
-                if !seen.insert(hash_row(&key)) {
-                    return Err(DbError::DuplicateKey(format!(
-                        "unique index {} on {} has a duplicate",
-                        idx.name, table.name
-                    )));
-                }
-            }
+    for (name, tw) in txn.all_writes() {
+        let table = table_of(db, name)?;
+        for idx in table.indexes.iter().filter(|i| i.unique) {
+            check_unique(db, table, idx, tw)?;
         }
     }
+    for (name, tw) in txn.all_writes() {
+        check_references(db, table_of(db, name)?, tw)?;
+    }
+    check_referenced(db, txn.all_writes())
+}
 
-    for table in db.catalog.tables.values() {
-        if table.foreign_keys.is_empty() {
+fn table_of<'a, V: Vfs>(db: &'a Database<V>, name: &str) -> DbResult<&'a TableSchema> {
+    db.catalog
+        .table(name)
+        .ok_or_else(|| DbError::Runtime(format!("no such table: {name}")))
+}
+
+fn check_unique<V: Vfs>(
+    db: &Database<V>,
+    table: &TableSchema,
+    idx: &IndexSchema,
+    tw: &TableWrites,
+) -> DbResult<()> {
+    let duplicate = || {
+        Err(DbError::DuplicateKey(format!(
+            "unique index {} on {} has a duplicate",
+            idx.name, table.name
+        )))
+    };
+    let heap = Heap::from_meta(table.heap_meta);
+    let tree = BTree::from_meta(idx.meta_page);
+    let mut seen: HashSet<Vec<u8>> = HashSet::new();
+    for values in tw.new_rows() {
+        let key = column_values(table, &idx.columns, values)?;
+        if key.iter().any(Value::is_null) {
             continue;
         }
-        let children = db.scan_table_latest(&table.name)?;
-        for fk in &table.foreign_keys {
-            let parent = db
-                .catalog
-                .table(&fk.ref_table)
-                .ok_or_else(|| DbError::Corrupted("missing referenced table".into()))?;
-            let parents = db.scan_table_latest(&parent.name)?;
-            let mut parent_keys = HashSet::new();
-            for p in &parents {
-                let mut key = Vec::new();
-                let mut ok = true;
-                for c in &fk.ref_columns {
-                    let i = parent
-                        .column_index(c)
-                        .ok_or_else(|| DbError::Corrupted("missing referenced column".into()))?;
-                    if p.values[i].is_null() {
-                        ok = false;
-                        break;
-                    }
-                    key.push(p.values[i].clone());
-                }
-                if ok {
-                    parent_keys.insert(hash_row(&key));
-                }
+        if !seen.insert(hash_row(&key)) {
+            return duplicate();
+        }
+        let mut rids = Vec::new();
+        tree.scan_from(&db.storage, &key, None, None, |payload| {
+            rids.extend(rid_of(payload));
+            Ok(())
+        })?;
+        for rid in rids {
+            if tw.stored.contains_key(&rid) {
+                continue;
             }
-            for c in &children {
-                let mut key = Vec::new();
-                let mut ok = true;
-                for col in &fk.columns {
-                    let i = table
-                        .column_index(col)
-                        .ok_or_else(|| DbError::Runtime("missing FK column".into()))?;
-                    if c.values[i].is_null() {
-                        ok = false;
-                        break;
-                    }
-                    key.push(c.values[i].clone());
-                }
-                if ok && !parent_keys.contains(&hash_row(&key)) {
-                    return Err(DbError::ConstraintViolation(format!(
-                        "foreign key on {} does not reference {}",
-                        table.name, fk.ref_table
-                    )));
-                }
+            if heap.read(&db.storage, rid)?.xmax == 0 {
+                return duplicate();
             }
         }
     }
     Ok(())
 }
 
-fn apply_writes<V: Vfs>(
-    storage: &Storage<V>,
-    catalog: &Catalog,
-    cts: u64,
-    writes: &[WriteOp],
+fn rid_of(payload: &[u8]) -> Option<Rid> {
+    Rid::from_i64(i64::from_le_bytes(payload.try_into().ok()?))
+}
+
+/// Every foreign key in a new or changed child row must have a parent.
+fn check_references<V: Vfs>(
+    db: &Database<V>,
+    table: &TableSchema,
+    tw: &TableWrites,
 ) -> DbResult<()> {
-    for op in writes {
-        match op {
-            WriteOp::Insert { table, values, .. } => {
-                let schema = catalog
-                    .table(table)
-                    .ok_or_else(|| DbError::Corrupted("missing table".into()))?;
-                physical_insert(storage, schema, cts, values)?;
-            }
-            WriteOp::Update {
-                table,
-                rid,
-                expect_xmin,
-                expect_xmax,
-                values,
-            } => {
-                let schema = catalog
-                    .table(table)
-                    .ok_or_else(|| DbError::Corrupted("missing table".into()))?;
-                let heap = Heap::from_meta(schema.heap_meta);
-                let rec = heap.read(storage, *rid)?;
-                if rec.xmin != *expect_xmin || rec.xmax != *expect_xmax || rec.xmax != 0 {
-                    return Err(DbError::SerializationFailure);
-                }
-                heap.set_xmax(storage, *rid, cts)?;
-                physical_insert(storage, schema, cts, values)?;
-            }
-            WriteOp::Delete {
-                table,
-                rid,
-                expect_xmin,
-                expect_xmax,
-            } => {
-                let schema = catalog
-                    .table(table)
-                    .ok_or_else(|| DbError::Corrupted("missing table".into()))?;
-                let heap = Heap::from_meta(schema.heap_meta);
-                let rec = heap.read(storage, *rid)?;
-                if rec.xmin != *expect_xmin || rec.xmax != *expect_xmax || rec.xmax != 0 {
-                    return Err(DbError::SerializationFailure);
-                }
-                heap.set_xmax(storage, *rid, cts)?;
+    for fk in &table.foreign_keys {
+        let mut wanted: HashMap<Vec<u8>, Vec<Value>> = HashMap::new();
+        for values in tw.new_rows() {
+            let key = column_values(table, &fk.columns, values)?;
+            if !key.iter().any(Value::is_null) {
+                wanted.insert(hash_row(&key), key);
             }
         }
+        let parent = table_of(db, &fk.ref_table)?;
+        let found = present_keys(db, parent, &fk.ref_columns, &wanted)?;
+        if found.len() != wanted.len() {
+            return Err(DbError::ConstraintViolation(format!(
+                "foreign key on {} does not reference {}",
+                table.name, fk.ref_table
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// No child row may still refer to a key that a delete or update removed.
+fn check_referenced<V: Vfs>(
+    db: &Database<V>,
+    writes: &BTreeMap<String, TableWrites>,
+) -> DbResult<()> {
+    for child in db.catalog.tables.values() {
+        for fk in &child.foreign_keys {
+            let Some(tw) = writes.get(&fk.ref_table).filter(|w| !w.stored.is_empty()) else {
+                continue;
+            };
+            let parent = table_of(db, &fk.ref_table)?;
+            let heap = Heap::from_meta(parent.heap_meta);
+            let mut gone: HashMap<Vec<u8>, Vec<Value>> = HashMap::new();
+            for rid in tw.stored.keys() {
+                let old = decode_row(&heap.read(&db.storage, *rid)?.data)?;
+                let key = column_values(parent, &fk.ref_columns, &old)?;
+                if !key.iter().any(Value::is_null) {
+                    gone.insert(hash_row(&key), key);
+                }
+            }
+            for kept in present_keys(db, parent, &fk.ref_columns, &gone)? {
+                gone.remove(&kept);
+            }
+            if !present_keys(db, child, &fk.columns, &gone)?.is_empty() {
+                return Err(DbError::ConstraintViolation(format!(
+                    "foreign key on {} does not reference {}",
+                    child.name, fk.ref_table
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Which of `wanted` occur in `columns` of the table as it would be after this
+/// commit. Uses an index for a few keys and one scan for many.
+fn present_keys<V: Vfs>(
+    db: &Database<V>,
+    table: &TableSchema,
+    columns: &[String],
+    wanted: &HashMap<Vec<u8>, Vec<Value>>,
+) -> DbResult<HashSet<Vec<u8>>> {
+    let mut found = HashSet::new();
+    if wanted.is_empty() {
+        return Ok(found);
+    }
+    let index = table.indexes.iter().find(|i| {
+        i.columns.len() >= columns.len()
+            && columns
+                .iter()
+                .zip(&i.columns)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    });
+    let rows = Heap::from_meta(table.heap_meta).count(&db.storage)? as usize;
+    let pending = db
+        .current_txn()
+        .and_then(|t| t.writes(&table.name))
+        .map_or(0, |w| w.stored.len() + w.inserts.len());
+    // An index probe also walks this transaction's own writes to the table.
+    if let Some(idx) = index.filter(|_| wanted.len() * (4 + pending) < rows + pending + 64) {
+        let latest = db.storage.durable_cts();
+        for (hash, key) in wanted {
+            if !db
+                .scan_index_at(&idx.name, key, None, None, latest)?
+                .is_empty()
+            {
+                found.insert(hash.clone());
+            }
+        }
+        return Ok(found);
+    }
+    for row in db.scan_table_latest(&table.name)? {
+        let key = column_values(table, columns, &row.values)?;
+        if key.iter().any(Value::is_null) {
+            continue;
+        }
+        let hash = hash_row(&key);
+        if wanted.contains_key(&hash) {
+            found.insert(hash);
+        }
+    }
+    Ok(found)
+}
+
+fn apply_writes<V: Vfs>(
+    storage: &Storage<V>,
+    table: &TableSchema,
+    cts: u64,
+    tw: &TableWrites,
+) -> DbResult<()> {
+    let heap = Heap::from_meta(table.heap_meta);
+    for (rid, w) in &tw.stored {
+        heap.set_xmax(storage, *rid, cts)?;
+        if let Some(values) = &w.values {
+            physical_insert(storage, table, cts, values)?;
+        }
+    }
+    for values in tw.inserts.values() {
+        physical_insert(storage, table, cts, values)?;
     }
     Ok(())
 }
@@ -510,28 +580,41 @@ fn physical_insert<V: Vfs>(
     values: &[Value],
 ) -> DbResult<Rid> {
     let heap = Heap::from_meta(table.heap_meta);
-    let data = encode_row(values);
-    let rid = heap.insert(storage, cts, 0, &data)?;
+    let rid = heap.insert(storage, cts, 0, &encode_row(values))?;
     for idx in &table.indexes {
-        if let Some(mut key) = index_key(table, idx, values) {
-            key.push(Value::Integer(rid.to_i64()));
-            let payload = rid.to_i64().to_le_bytes().to_vec();
-            BTree::from_meta(idx.meta_page).insert(storage, key, &payload)?;
-        }
+        let key = index_entry(table, &idx.columns, values, rid)?;
+        BTree::from_meta(idx.meta_page).insert(storage, key, &rid.to_i64().to_le_bytes())?;
     }
     Ok(rid)
 }
 
-fn index_key(table: &TableSchema, idx: &IndexSchema, values: &[Value]) -> Option<Vec<Value>> {
-    let mut key = Vec::with_capacity(idx.columns.len() + 1);
-    for c in &idx.columns {
-        let i = table.column_index(c)?;
-        if values[i].is_null() {
-            return None;
-        }
-        key.push(values[i].clone());
-    }
-    Some(key)
+pub(crate) fn column_values(
+    table: &TableSchema,
+    columns: &[String],
+    values: &[Value],
+) -> DbResult<Vec<Value>> {
+    columns
+        .iter()
+        .map(|c| {
+            table
+                .column_index(c)
+                .and_then(|i| values.get(i).cloned())
+                .ok_or_else(|| DbError::Corrupted(format!("no column {c} in {}", table.name)))
+        })
+        .collect()
+}
+
+/// Index key of a row version: the column values, NULLs included, then the
+/// row id, which keeps versions of one logical row apart.
+pub(crate) fn index_entry(
+    table: &TableSchema,
+    columns: &[String],
+    values: &[Value],
+    rid: Rid,
+) -> DbResult<Vec<Value>> {
+    let mut key = column_values(table, columns, values)?;
+    key.push(Value::Integer(rid.to_i64()));
+    Ok(key)
 }
 
 pub fn vacuum<V: Vfs>(db: &mut Database<V>) -> DbResult<usize> {
@@ -541,29 +624,29 @@ pub fn vacuum<V: Vfs>(db: &mut Database<V>) -> DbResult<usize> {
         .map(|t| t.snapshot)
         .min()
         .unwrap_or_else(|| db.storage.durable_cts());
-    let cts = db.storage.take_cts();
-    let catalog = db.catalog.clone();
-    let mut removed = 0usize;
-    db.storage.commit_apply(cts, |storage| {
-        for table in catalog.tables.values() {
-            let heap = Heap::from_meta(table.heap_meta);
-            let records = heap.scan(storage)?;
-            for rec in records {
-                if rec.xmax == 0 || rec.xmax > oldest {
-                    continue;
-                }
-                let values = decode_row(&rec.data)?;
-                for idx in &table.indexes {
-                    if let Some(mut key) = index_key(table, idx, &values) {
-                        key.push(Value::Integer(rec.rid.to_i64()));
-                        BTree::from_meta(idx.meta_page).delete(storage, &key)?;
-                    }
-                }
-                heap.vacuum_row(storage, rec.rid)?;
-                removed += 1;
+    let mut dead = Vec::new();
+    for table in db.catalog.tables.values() {
+        let heap = Heap::from_meta(table.heap_meta);
+        heap.for_each(&db.storage, |rid, (_, xmax), data| {
+            if xmax != 0 && xmax <= oldest {
+                dead.push((table, rid, decode_row(data)?));
             }
+            Ok(())
+        })?;
+    }
+    if dead.is_empty() {
+        return Ok(0);
+    }
+    let cts = db.storage.take_cts();
+    db.storage.commit_apply(cts, |storage| {
+        for (table, rid, values) in &dead {
+            for idx in &table.indexes {
+                let key = index_entry(table, &idx.columns, values, *rid)?;
+                BTree::from_meta(idx.meta_page).delete(storage, &key)?;
+            }
+            Heap::from_meta(table.heap_meta).vacuum_row(storage, *rid)?;
         }
         Ok(())
     })?;
-    Ok(removed)
+    Ok(dead.len())
 }

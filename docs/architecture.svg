@@ -1,116 +1,111 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800">
-  <rect width="1200" height="800" fill="#f4ecd9"/>
-  <rect x="18" y="18" width="1164" height="764" fill="none" stroke="#2a2822" stroke-width="1.2" opacity="0.35"/>
-
-  <text x="46" y="76" font-family="Georgia, 'Times New Roman', serif" font-size="44" fill="#24221c">SiltDB</text>
-  <text x="48" y="108" font-family="Georgia, 'Times New Roman', serif" font-size="18" font-style="italic" fill="#4b463b">a relational database written from scratch in Rust, standard library only</text>
-
-  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c">
-    <rect x="46" y="140" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="165" font-weight="600">SQL</text>
-    <text x="62" y="186" font-size="14" fill="#4b463b">hand-written lexer, Pratt parser, error spans</text>
-
-    <rect x="46" y="218" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="243" font-weight="600">Planner</text>
-    <text x="62" y="264" font-size="14" fill="#4b463b">pushdown, histograms, left-deep DP join order</text>
-
-    <rect x="46" y="296" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="321" font-weight="600">Executor</text>
-    <text x="62" y="342" font-size="14" fill="#4b463b">hash / index nested loop / merge, external sort</text>
-
-    <rect x="46" y="374" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="399" font-weight="600">Catalog and MVCC</text>
-    <text x="62" y="420" font-size="14" fill="#4b463b">snapshots, first-committer-wins, vacuum</text>
-
-    <rect x="46" y="452" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="477" font-weight="600">Buffer pool</text>
-    <text x="62" y="498" font-size="14" fill="#4b463b">CLOCK eviction, pins, WAL page-flush rule</text>
-
-    <rect x="46" y="530" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="555" font-weight="600">Page stores</text>
-    <text x="62" y="576" font-size="14" fill="#4b463b">slotted heap, B+tree, overflow chains</text>
-
-    <rect x="46" y="608" width="360" height="58" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <text x="62" y="633" font-weight="600">WAL</text>
-    <text x="62" y="654" font-size="14" fill="#4b463b">physical redo, checkpoints, recovery</text>
-
-    <rect x="46" y="686" width="360" height="36" fill="none" stroke="#2a2822" stroke-width="1.3" stroke-dasharray="5 4"/>
-    <text x="62" y="709" font-size="14" fill="#4b463b">Vfs: OS files or fault-injecting memory files</text>
-  </g>
-
-  <g stroke="#2a2822" stroke-width="1.2" fill="none">
-    <path d="M226 198 L226 218"/>
-    <path d="M226 276 L226 296"/>
-    <path d="M226 354 L226 374"/>
-    <path d="M226 432 L226 452"/>
-    <path d="M226 510 L226 530"/>
-    <path d="M226 588 L226 608"/>
-    <path d="M226 666 L226 686"/>
-  </g>
-  <g fill="#2a2822">
-    <path d="M222 215 L226 222 L230 215 Z"/>
-    <path d="M222 293 L226 300 L230 293 Z"/>
-    <path d="M222 371 L226 378 L230 371 Z"/>
-    <path d="M222 449 L226 456 L230 449 Z"/>
-    <path d="M222 527 L226 534 L230 527 Z"/>
-    <path d="M222 605 L226 612 L230 605 Z"/>
-    <path d="M222 683 L226 690 L230 683 Z"/>
-  </g>
-
-  <text x="46" y="758" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#6a6355">MIT licensed. No crates, no unsafe code.</text>
-
-  <g font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="16" fill="#24221c">
-    <text x="470" y="150" font-size="22" font-weight="600">A 4 KiB page</text>
-    <rect x="470" y="166" width="680" height="86" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <line x1="550" y1="166" x2="550" y2="252" stroke="#2a2822" stroke-width="1"/>
-    <line x1="618" y1="166" x2="618" y2="252" stroke="#2a2822" stroke-width="1"/>
-    <line x1="674" y1="166" x2="674" y2="252" stroke="#2a2822" stroke-width="1"/>
-    <line x1="1000" y1="166" x2="1000" y2="252" stroke="#2a2822" stroke-width="1"/>
-    <text x="478" y="188" font-size="13" font-weight="600">magic</text>
-    <text x="478" y="208" font-size="12" fill="#4b463b">4 bytes</text>
-    <text x="560" y="188" font-size="13" font-weight="600">CRC-32</text>
-    <text x="560" y="208" font-size="12" fill="#4b463b">4 bytes</text>
-    <text x="628" y="188" font-size="13" font-weight="600">LSN</text>
-    <text x="628" y="208" font-size="12" fill="#4b463b">8 bytes</text>
-    <text x="684" y="188" font-size="13" font-weight="600">kind / flags</text>
-    <text x="684" y="208" font-size="12" fill="#4b463b">heap, leaf, interior ...</text>
-    <text x="1010" y="188" font-size="13" font-weight="600">body</text>
-    <text x="1010" y="208" font-size="12" fill="#4b463b">4 KiB total</text>
-
-    <text x="470" y="304" font-size="22" font-weight="600">Slotted heap page</text>
-    <rect x="470" y="320" width="680" height="120" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <rect x="486" y="336" width="132" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
-    <rect x="630" y="336" width="180" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
-    <rect x="822" y="336" width="150" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
-    <rect x="984" y="336" width="150" height="88" fill="none" stroke="#2a2822" stroke-width="1"/>
-    <text x="494" y="360" font-size="13">page header</text>
-    <text x="494" y="380" font-size="12" fill="#4b463b">next / prev, slots</text>
-    <text x="638" y="360" font-size="13">record 0</text>
-    <text x="638" y="380" font-size="12" fill="#4b463b">xmin, xmax, data</text>
-    <text x="830" y="360" font-size="13">record 1</text>
-    <text x="830" y="380" font-size="12" fill="#4b463b">inline or overflow</text>
-    <text x="992" y="360" font-size="13">slot directory</text>
-    <text x="992" y="380" font-size="12" fill="#4b463b">grows down</text>
-    <text x="470" y="466" font-size="12" fill="#4b463b">xmin and xmax are commit timestamps. A row is visible when xmin &lt;= snapshot and (xmax = 0 or xmax &gt; snapshot).</text>
-
-    <text x="470" y="508" font-size="22" font-weight="600">WAL record</text>
-    <rect x="470" y="524" width="680" height="78" fill="#efe4cd" stroke="#2a2822" stroke-width="1.3"/>
-    <line x1="546" y1="524" x2="546" y2="602" stroke="#2a2822" stroke-width="1"/>
-    <line x1="664" y1="524" x2="664" y2="602" stroke="#2a2822" stroke-width="1"/>
-    <line x1="752" y1="524" x2="752" y2="602" stroke="#2a2822" stroke-width="1"/>
-    <text x="478" y="546" font-size="13" font-weight="600">length</text>
-    <text x="478" y="566" font-size="12" fill="#4b463b">u32</text>
-    <text x="556" y="546" font-size="13" font-weight="600">CRC-32</text>
-    <text x="556" y="566" font-size="12" fill="#4b463b">over LSN onward</text>
-    <text x="674" y="546" font-size="13" font-weight="600">LSN / CTS</text>
-    <text x="674" y="566" font-size="12" fill="#4b463b">record order</text>
-    <text x="762" y="546" font-size="13" font-weight="600">type and payload</text>
-    <text x="762" y="566" font-size="12" fill="#4b463b">page image, commit, checkpoint</text>
-    <text x="470" y="626" font-size="12" fill="#4b463b">A commit appends page after-images, then a commit record, then fsyncs once. Recovery replays them in LSN order.</text>
-
-    <text x="470" y="676" font-size="22" font-weight="600">Design rules</text>
-    <text x="470" y="702" font-size="14" fill="#4b463b">No-steal: pages touched by an uncommitted transaction are never written to the database file.</text>
-    <text x="470" y="724" font-size="14" fill="#4b463b">Redo-only WAL: recovery ignores uncommitted records and truncates a torn tail before replay.</text>
-    <text x="470" y="746" font-size="14" fill="#4b463b">Every page checksum is verified on read; corruption is reported, never ignored.</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" width="1200" height="800" role="img" aria-label="SiltDB architecture: query layers on the left, page, heap and log layouts on the right">
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 L7.5 4 L0 7.5 Z" fill="#2a2822"/></marker></defs>
+<defs><marker id="b" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0.5 L7.5 4 L0 7.5 Z" fill="#9c4a2f"/></marker></defs>
+<rect x="0" y="0" width="1200" height="800" fill="#f4ecd9" stroke="none" stroke-width="1.2"/>
+<text x="46" y="72" font-family="Georgia, 'Times New Roman', serif" font-size="44" fill="#24221c">SiltDB</text>
+<text x="48" y="102" font-family="Georgia, 'Times New Roman', serif" font-size="17" fill="#5a5446" font-style="italic">a relational database written from scratch in Rust, standard library only</text>
+<rect x="46" y="140" width="372" height="62" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="62" y="166" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">SQL</text>
+<text x="62" y="187" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">lexer, Pratt parser, error positions</text>
+<path d="M232 202 L232 222" stroke="#2a2822" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+<rect x="46" y="222" width="372" height="62" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="62" y="248" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">Planner</text>
+<text x="62" y="269" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">pushdown, histograms, left-deep DP, column binding</text>
+<path d="M232 284 L232 304" stroke="#2a2822" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+<rect x="46" y="304" width="372" height="62" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="62" y="330" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">Executor</text>
+<text x="62" y="351" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">hash, merge and index joins, cached subqueries</text>
+<path d="M232 366 L232 386" stroke="#2a2822" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+<rect x="46" y="386" width="372" height="62" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="62" y="412" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">Transactions</text>
+<text x="62" y="433" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">snapshots, buffered writes, commit-time checks</text>
+<path d="M232 448 L232 468" stroke="#2a2822" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+<rect x="46" y="468" width="372" height="62" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="62" y="494" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">Heap and B+tree</text>
+<text x="62" y="515" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">row versions, overflow chains, variable-length keys</text>
+<path d="M232 530 L232 550" stroke="#2a2822" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+<rect x="46" y="550" width="372" height="62" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="62" y="576" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">Buffer pool</text>
+<text x="62" y="597" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">CLOCK, pins, no uncommitted page leaves memory</text>
+<path d="M232 612 L232 632" stroke="#2a2822" stroke-width="1.4" fill="none" marker-end="url(#a)"/>
+<rect x="46" y="632" width="372" height="62" fill="none" stroke="#2a2822" stroke-width="1.2" stroke-dasharray="5 4"/>
+<text x="62" y="658" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="17" fill="#24221c" font-weight="600">Vfs</text>
+<text x="62" y="679" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">OS files with a lock, or memory with crash injection</text>
+<text x="46" y="752" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446">No crates. No unsafe code. MIT licensed.</text>
+<text x="476" y="156" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="20" fill="#24221c" font-weight="600">Every page: 4 KiB, checksummed</text>
+<rect x="476" y="170" width="62" height="52" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="507.0" y="192" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">magic</text>
+<text x="507.0" y="211" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">4</text>
+<rect x="538" y="170" width="70" height="52" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="573.0" y="192" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">CRC-32</text>
+<text x="573.0" y="211" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">4</text>
+<rect x="608" y="170" width="74" height="52" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="645.0" y="192" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">LSN</text>
+<text x="645.0" y="211" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">8</text>
+<rect x="682" y="170" width="58" height="52" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="711.0" y="192" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">kind</text>
+<text x="711.0" y="211" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">2</text>
+<rect x="740" y="170" width="34" height="52" fill="none" stroke="#2a2822" stroke-width="1.2"/>
+<text x="757.0" y="211" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">6</text>
+<rect x="774" y="170" width="380" height="52" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="964.0" y="192" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">body</text>
+<text x="964.0" y="211" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">4,072 bytes</text>
+<text x="476" y="244" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#5a5446">Verified on every read from disk. Page 0 also holds the catalog roots and the last commit timestamp.</text>
+<text x="476" y="292" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="20" fill="#24221c" font-weight="600">Heap page: row versions and slots</text>
+<rect x="476" y="306" width="678" height="76" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<rect x="476" y="306" width="95" height="76" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="523.5" y="340" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">links</text>
+<text x="523.5" y="360" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">next, prev</text>
+<rect x="571" y="306" width="141" height="76" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="641.5" y="340" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">version A</text>
+<text x="641.5" y="360" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">xmin 4, xmax 9</text>
+<rect x="712" y="306" width="141" height="76" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="782.5" y="340" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">version B</text>
+<text x="782.5" y="360" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">xmin 9, xmax 0</text>
+<rect x="853" y="306" width="159" height="76" fill="none" stroke="#2a2822" stroke-width="1.2" stroke-dasharray="4 4"/>
+<text x="932.5" y="340" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">free space</text>
+<text x="932.5" y="360" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle"></text>
+<rect x="1012" y="306" width="71" height="76" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="1047.5" y="340" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">slot 1</text>
+<text x="1047.5" y="360" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">B</text>
+<rect x="1083" y="306" width="71" height="76" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="1118.5" y="340" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">slot 0</text>
+<text x="1118.5" y="360" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12" fill="#5a5446" text-anchor="middle">A</text>
+<text x="476" y="404" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#5a5446">An update writes B and stamps A. Visible at S: xmin &#8804; S and (xmax = 0 or xmax &gt; S). 7 sees A, 9 sees B.</text>
+<text x="476" y="422" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#5a5446">Rows over 600 bytes move to a chain of overflow pages. Indexes hold one entry per version, NULL keys included.</text>
+<text x="476" y="470" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="20" fill="#24221c" font-weight="600">Commit and checkpoint</text>
+<text x="476" y="500" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446">log</text>
+<text x="476" y="620" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446">database</text>
+<rect x="550" y="484" width="84" height="34" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="592" y="506" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" text-anchor="middle">page 0</text>
+<rect x="634" y="484" width="84" height="34" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="676" y="506" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" text-anchor="middle">page 12</text>
+<rect x="718" y="484" width="84" height="34" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="760" y="506" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" text-anchor="middle">page 40</text>
+<rect x="802" y="484" width="84" height="34" fill="#e2d3b3" stroke="#2a2822" stroke-width="1.2"/>
+<text x="844" y="506" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" font-weight="600" text-anchor="middle">commit 9</text>
+<path d="M896 474 L896 530" stroke="#9c4a2f" stroke-width="2.4"/>
+<text x="906" y="498" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#9c4a2f" font-weight="600">one fsync</text>
+<text x="906" y="515" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="12.5" fill="#5a5446">commit 9 is durable</text>
+<path d="M592 522 L592 596" stroke="#9c4a2f" stroke-width="1.4" fill="none" marker-end="url(#b)"/>
+<path d="M676 522 L760 596" stroke="#9c4a2f" stroke-width="1.4" fill="none" marker-end="url(#b)"/>
+<path d="M760 522 L928 596" stroke="#9c4a2f" stroke-width="1.4" fill="none" marker-end="url(#b)"/>
+<text x="912" y="548" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446">checkpoint: write pages, fsync, then</text>
+<text x="912" y="566" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446">rename a new log over the old one</text>
+<rect x="550" y="600" width="84" height="34" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="592" y="622" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" text-anchor="middle">page 0</text>
+<rect x="634" y="600" width="84" height="34" fill="none" stroke="#2a2822" stroke-width="1.2"/>
+<text x="676" y="622" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446" text-anchor="middle">...</text>
+<rect x="718" y="600" width="84" height="34" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="760" y="622" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" text-anchor="middle">page 12</text>
+<rect x="802" y="600" width="84" height="34" fill="none" stroke="#2a2822" stroke-width="1.2"/>
+<text x="844" y="622" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446" text-anchor="middle">...</text>
+<rect x="886" y="600" width="84" height="34" fill="#efe4cd" stroke="#2a2822" stroke-width="1.2"/>
+<text x="928" y="622" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#24221c" text-anchor="middle">page 40</text>
+<rect x="970" y="600" width="84" height="34" fill="none" stroke="#2a2822" stroke-width="1.2"/>
+<text x="1012" y="622" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#5a5446" text-anchor="middle">...</text>
+<text x="476" y="682" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="20" fill="#24221c" font-weight="600">Rules</text>
+<text x="476" y="708" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">No-steal, redo-only: recovery replays committed page images and drops a torn tail. Nothing is undone.</text>
+<text x="476" y="730" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">First committer wins per row. Unique and foreign keys are checked against the latest state at commit.</text>
+<text x="476" y="752" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="14" fill="#5a5446">A failed log fsync stops all further writes until the database is reopened and recovered.</text>
 </svg>

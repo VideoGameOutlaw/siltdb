@@ -4,6 +4,8 @@ use crate::storage::page::{Page, PageId, HEADER_SIZE, PAGE_HEAP, PAGE_HEAP_META,
 use crate::storage::store::Storage;
 use crate::storage::vfs::Vfs;
 
+use std::borrow::Cow;
+
 const M_FIRST: usize = HEADER_SIZE;
 const M_LAST: usize = HEADER_SIZE + 4;
 const M_COUNT: usize = HEADER_SIZE + 8;
@@ -70,7 +72,6 @@ impl Heap {
             let mut page = guard.write();
             page.data.fill(0);
             page.set_kind(PAGE_HEAP_META);
-            page.seal();
         }
         Ok(Heap { meta_page: pid })
     }
@@ -107,7 +108,6 @@ impl Heap {
         page.write_u32(M_LAST, last.0);
         page.write_u32(M_COUNT, count);
         page.write_u32(M_HINT, hint.0);
-        page.seal();
         Ok(())
     }
 
@@ -152,6 +152,11 @@ impl Heap {
             if chosen.is_none() && self.page_has_space(storage, last, rec_len)? {
                 chosen = Some(last);
             }
+            if chosen.is_none() {
+                chosen = storage.take_space(self.meta_page, |pid| {
+                    self.page_has_space(storage, pid, rec_len)
+                })?;
+            }
             match chosen {
                 Some(pid) => (pid, first, last),
                 None => {
@@ -160,7 +165,6 @@ impl Heap {
                     {
                         let mut prev = prev_guard.write();
                         prev.write_u32(D_NEXT, next.0);
-                        prev.seal();
                     }
                     (next, first, next)
                 }
@@ -169,10 +173,11 @@ impl Heap {
 
         let slot = {
             let guard = storage.fetch(target)?;
+            if guard.read().kind() != PAGE_HEAP {
+                return Err(DbError::Corrupted("heap page has wrong kind".into()));
+            }
             let mut page = guard.write();
-            let slot = insert_into_page(&mut page, &record)?;
-            page.seal();
-            slot
+            insert_into_page(&mut page, &record)?
         };
         self.set_meta(
             storage,
@@ -204,7 +209,6 @@ impl Heap {
             page.write_u16(D_SLOTS, 0);
             page.write_u16(D_FREE_START, D_BODY as u16);
             page.write_u16(D_FREE_END, PAGE_SIZE as u16);
-            page.seal();
         }
         Ok(pid)
     }
@@ -225,6 +229,9 @@ impl Heap {
 
     pub fn set_xmax<V: Vfs>(&self, storage: &Storage<V>, rid: Rid, xmax: u64) -> DbResult<()> {
         let guard = storage.fetch(PageId(rid.page))?;
+        if guard.read().kind() != PAGE_HEAP {
+            return Err(DbError::Corrupted("heap page has wrong kind".into()));
+        }
         let mut page = guard.write();
         let len = slot_len(&page, rid.slot)?;
         let off = slot_off(&page, rid.slot)?;
@@ -232,7 +239,6 @@ impl Heap {
             return Err(DbError::Corrupted("short heap record".into()));
         }
         page.write_u64(off + RH_XMAX, xmax);
-        page.seal();
         Ok(())
     }
 
@@ -247,50 +253,62 @@ impl Heap {
             rid,
             xmin,
             xmax,
-            data,
+            data: data.into_owned(),
         })
     }
 
     pub fn scan<V: Vfs>(&self, storage: &Storage<V>) -> DbResult<Vec<StoredRecord>> {
-        let (first, _last, _count, _hint) = self.meta(storage)?;
         let mut out = Vec::new();
+        self.for_each(storage, |rid, (xmin, xmax), data| {
+            out.push(StoredRecord {
+                rid,
+                xmin,
+                xmax,
+                data: data.to_vec(),
+            });
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Visit every stored version as `(rid, (xmin, xmax), bytes)`.
+    pub fn for_each<V: Vfs>(
+        &self,
+        storage: &Storage<V>,
+        mut visit: impl FnMut(Rid, (u64, u64), &[u8]) -> DbResult<()>,
+    ) -> DbResult<()> {
+        let (first, _last, _count, _hint) = self.meta(storage)?;
         let mut current = first;
-        let mut guard_count = 0u32;
-        let limit = storage.page_count().saturating_add(1);
+        let mut pages = 0u32;
+        let limit = storage.page_count();
         while current.0 != 0 {
-            if guard_count > limit {
+            pages += 1;
+            if pages > limit {
                 return Err(DbError::Corrupted("heap page chain cycle".into()));
             }
-            guard_count += 1;
             let guard = storage.fetch(current)?;
             let page = guard.read();
             if page.kind() != PAGE_HEAP {
                 return Err(DbError::Corrupted("heap page has wrong kind".into()));
             }
-            let slots = page.read_u16(D_SLOTS);
-            for slot in 0..slots {
-                let len = slot_len(&page, slot)?;
-                if len == 0 {
+            for slot in 0..page.read_u16(D_SLOTS) {
+                if slot_len(&page, slot)? == 0 {
                     continue;
                 }
                 let (xmin, xmax, data) = record_at(storage, &page, slot)?;
-                out.push(StoredRecord {
-                    rid: Rid {
-                        page: current.0,
-                        slot,
-                    },
-                    xmin,
-                    xmax,
-                    data,
-                });
+                let rid = Rid {
+                    page: current.0,
+                    slot,
+                };
+                visit(rid, (xmin, xmax), &data)?;
             }
             current = PageId(page.read_u32(D_NEXT));
         }
-        Ok(out)
+        Ok(())
     }
 
-    /// Remove a dead version. The slot index is retired, so RIDs handed out
-    /// earlier stay meaningful; the page is compacted afterwards.
+    /// Remove a dead version and compact its page. The slot can be reused, so
+    /// the caller must first remove every index entry that leads to it.
     pub fn vacuum_row<V: Vfs>(&self, storage: &Storage<V>, rid: Rid) -> DbResult<()> {
         let overflow = {
             let guard = storage.fetch(PageId(rid.page))?;
@@ -310,7 +328,7 @@ impl Heap {
             page.write_u16(slot_pos(rid.slot), 0);
             page.write_u16(slot_pos(rid.slot) + 2, 0);
             compact(&mut page);
-            page.seal();
+            storage.note_space(self.meta_page, PageId(rid.page));
             if flags & FLAG_OVERFLOW != 0 {
                 Some(ov)
             } else {
@@ -324,6 +342,30 @@ impl Heap {
         }
         Ok(())
     }
+}
+
+/// Structural check for a heap page that just came from disk. A page can carry
+/// a valid checksum and still be nonsense if something else wrote the file.
+pub(crate) fn check_page(page: &Page) -> DbResult<()> {
+    let bad = |what: &str| Err(DbError::Corrupted(format!("heap page has {what}")));
+    let slots = page.read_u16(D_SLOTS) as usize;
+    if D_BODY + slots * SLOT_SIZE > PAGE_SIZE {
+        return bad("too many slots");
+    }
+    let free_start = page.read_u16(D_FREE_START) as usize;
+    let free_end = page.read_u16(D_FREE_END) as usize;
+    if free_end != PAGE_SIZE - slots * SLOT_SIZE || free_start < D_BODY || free_start > free_end {
+        return bad("bad free space bounds");
+    }
+    for slot in 0..slots {
+        let pos = slot_pos(slot as u16);
+        let off = page.read_u16(pos) as usize;
+        let len = page.read_u16(pos + 2) as usize;
+        if len != 0 && (len < RH_SIZE || off < D_BODY || off + len > free_start) {
+            return bad("a record outside its bounds");
+        }
+    }
+    Ok(())
 }
 
 fn slot_pos(slot: u16) -> usize {
@@ -390,11 +432,11 @@ fn insert_into_page(page: &mut Page, record: &[u8]) -> DbResult<u16> {
     Ok(slot)
 }
 
-fn record_at<V: Vfs>(
+fn record_at<'a, V: Vfs>(
     storage: &Storage<V>,
-    page: &Page,
+    page: &'a Page,
     slot: u16,
-) -> DbResult<(u64, u64, Vec<u8>)> {
+) -> DbResult<(u64, u64, Cow<'a, [u8]>)> {
     let len = slot_len(page, slot)?;
     let off = slot_off(page, slot)?;
     if len < RH_SIZE || off < D_BODY || off + len > PAGE_SIZE {
@@ -409,13 +451,13 @@ fn record_at<V: Vfs>(
         if !overflow.is_valid() {
             return Err(DbError::Corrupted("overflow flag without page".into()));
         }
-        read_chain(storage, overflow, total)?
+        Cow::Owned(read_chain(storage, overflow, total)?)
     } else {
         let inline = &page.data[off + RH_SIZE..off + len];
         if inline.len() != total {
             return Err(DbError::Corrupted("heap record length mismatch".into()));
         }
-        inline.to_vec()
+        Cow::Borrowed(inline)
     };
     Ok((xmin, xmax, data))
 }

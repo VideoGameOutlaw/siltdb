@@ -189,6 +189,12 @@ pub enum Expr {
         table: Option<String>,
         name: String,
     },
+    /// A column already resolved to its position in the operator's input row.
+    /// Produced by the planner, never by the parser.
+    Slot {
+        index: usize,
+        label: String,
+    },
     Parameter(usize),
     Unary {
         op: UnaryOp,
@@ -653,9 +659,10 @@ impl fmt::Display for Expr {
                 Some(t) => write!(f, "{}.{}", quote_ident(t), quote_ident(name)),
                 None => write!(f, "{}", quote_ident(name)),
             },
+            Expr::Slot { label, .. } => f.write_str(label),
             Expr::Parameter(_) => write!(f, "?"),
             Expr::Unary { op, expr } => match op {
-                UnaryOp::Not => write!(f, "NOT ({})", expr),
+                UnaryOp::Not => write!(f, "(NOT ({}))", expr),
                 UnaryOp::Neg => write!(f, "-({})", expr),
                 UnaryOp::Plus => write!(f, "+({})", expr),
             },

@@ -1,7 +1,6 @@
 pub mod eval;
 pub mod sort;
 
-use crate::engine::txn::TableRow;
 use crate::engine::Database;
 use crate::error::{DbError, DbResult};
 use crate::exec::eval::{eval, Scope};
@@ -20,7 +19,7 @@ pub fn execute_plan<V: Vfs>(
     db: &mut Database<V>,
     plan: &Plan,
     params: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     stats: Option<&mut Vec<RunStat>>,
 ) -> DbResult<Vec<Row>> {
     let mut stats = stats;
@@ -31,7 +30,7 @@ fn run<V: Vfs>(
     db: &mut Database<V>,
     plan: &Plan,
     params: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     stats: &mut Option<&mut Vec<RunStat>>,
 ) -> DbResult<Vec<Row>> {
     let start = Instant::now();
@@ -45,7 +44,13 @@ fn run<V: Vfs>(
             ..
         } => {
             let rows = match index {
-                Some(i) => db.scan_index(&i.index, i.lower.as_deref(), i.prefix.as_deref())?,
+                Some(i) => {
+                    let mut prefix = Vec::with_capacity(i.prefix.len());
+                    for e in &i.prefix {
+                        prefix.push(eval(db, e, &Schema::new(), &[], outer, params)?);
+                    }
+                    db.scan_index(&i.index, &prefix, i.lower.as_ref(), i.upper.as_ref())?
+                }
                 None => db.scan_table(table)?,
             };
             let mut out = Vec::with_capacity(rows.len());
@@ -135,24 +140,20 @@ fn run<V: Vfs>(
             offset,
         } => {
             let rows = run(db, input, params, outer, stats)?;
-            let off = match offset {
-                Some(e) => {
-                    let v = eval(db, e, &Schema::new(), &[], outer, params)?;
-                    v.as_i64().unwrap_or(0).max(0) as usize
+            let mut count = |e: &Option<Expr>| -> DbResult<Option<i64>> {
+                let Some(e) = e else { return Ok(None) };
+                match eval(db, e, &Schema::new(), &[], outer, params)? {
+                    Value::Null => Ok(None),
+                    Value::Integer(n) => Ok(Some(n)),
+                    other => Err(DbError::Runtime(format!(
+                        "LIMIT and OFFSET take integers, got {}",
+                        other.type_name()
+                    ))),
                 }
-                None => 0,
             };
-            let lim = match limit {
-                Some(e) => {
-                    let v = eval(db, e, &Schema::new(), &[], outer, params)?;
-                    if v.is_null() {
-                        None
-                    } else {
-                        Some(v.as_i64().unwrap_or(0).max(0) as usize)
-                    }
-                }
-                None => None,
-            };
+            let off = count(offset)?.unwrap_or(0).max(0) as usize;
+            // As in SQLite, a negative or NULL limit means no limit.
+            let lim = count(limit)?.filter(|n| *n >= 0).map(|n| n as usize);
             rows.into_iter()
                 .skip(off)
                 .take(lim.unwrap_or(usize::MAX))
@@ -204,7 +205,7 @@ fn join<V: Vfs>(
     condition: Option<&Expr>,
     method: &JoinMethod,
     params: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     stats: &mut Option<&mut Vec<RunStat>>,
 ) -> DbResult<Vec<Row>> {
     let combined = left.schema.concat(&right.schema);
@@ -222,7 +223,7 @@ fn join<V: Vfs>(
                 let key = eval(db, outer_key, &left.schema, &l, outer, params)?;
                 let mut matched = false;
                 if !key.is_null() {
-                    for r in db.index_lookup(index, &[key])? {
+                    for r in db.scan_index(index, &[key], None, None)? {
                         if let Some(f) = right_filter {
                             if !truth_of(&eval(db, f, &right.schema, &r.values, outer, params)?) {
                                 continue;
@@ -312,44 +313,36 @@ fn join<V: Vfs>(
             let mut j = 0usize;
             while i < ls.len() {
                 let lk = &ls[i].keys[0];
-                if lk.is_null() {
-                    if kind == JoinKind::Left {
-                        let mut row = ls[i].row.clone();
-                        row.resize(row.len() + right.schema.cols.len(), Value::Null);
-                        out.push(row);
-                    }
-                    i += 1;
-                    continue;
-                }
-                let mut jend = j;
-                while jend < rs.len() && rs[jend].keys[0] == *lk {
-                    jend += 1;
-                }
                 let mut iend = i;
                 while iend < ls.len() && ls[iend].keys[0] == *lk {
                     iend += 1;
                 }
-                if jend > j {
-                    for l in &ls[i..iend] {
-                        for r in &rs[j..jend] {
-                            let mut row = l.row.clone();
-                            row.extend(r.row.iter().cloned());
-                            if condition_ok(db, condition, &combined, &row, outer, params)? {
-                                out.push(row);
-                            }
+                // NULL keys sort first and match nothing, not even each other.
+                while j < rs.len() && (rs[j].keys[0].is_null() || rs[j].keys[0] < *lk) {
+                    j += 1;
+                }
+                let mut jend = j;
+                while !lk.is_null() && jend < rs.len() && rs[jend].keys[0] == *lk {
+                    jend += 1;
+                }
+                for l in &ls[i..iend] {
+                    let mut matched = false;
+                    for r in &rs[j..jend] {
+                        let mut row = l.row.clone();
+                        row.extend(r.row.iter().cloned());
+                        if condition_ok(db, condition, &combined, &row, outer, params)? {
+                            matched = true;
+                            out.push(row);
                         }
                     }
-                } else if kind == JoinKind::Left {
-                    for l in &ls[i..iend] {
+                    if kind == JoinKind::Left && !matched {
                         let mut row = l.row.clone();
                         row.resize(row.len() + right.schema.cols.len(), Value::Null);
                         out.push(row);
                     }
                 }
                 i = iend;
-                while j < rs.len() && rs[j].keys[0] < *lk {
-                    j += 1;
-                }
+                j = jend;
             }
             Ok(out)
         }
@@ -383,7 +376,7 @@ fn condition_ok<V: Vfs>(
     condition: Option<&Expr>,
     schema: &Schema,
     row: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     params: &[Value],
 ) -> DbResult<bool> {
     match condition {
@@ -409,7 +402,7 @@ fn aggregate<V: Vfs>(
     group_by: &[Expr],
     calls: &[AggCall],
     params: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     stats: &mut Option<&mut Vec<RunStat>>,
 ) -> DbResult<Vec<Row>> {
     let rows = run(db, input, params, outer, stats)?;
@@ -449,7 +442,7 @@ fn update_agg<V: Vfs>(
     call: &AggCall,
     schema: &Schema,
     row: &[Value],
-    outer: &[Scope],
+    outer: &[Scope<'_>],
     params: &[Value],
 ) -> DbResult<()> {
     let value = match &call.arg {
@@ -540,22 +533,4 @@ fn finish_agg(call: &AggCall, state: &AggState) -> Value {
         AggFunc::Min => state.min.clone().unwrap_or(Value::Null),
         AggFunc::Max => state.max.clone().unwrap_or(Value::Null),
     }
-}
-
-pub fn apply_filter<V: Vfs>(
-    db: &mut Database<V>,
-    rows: Vec<TableRow>,
-    filter: &Option<Expr>,
-    schema: &Schema,
-    outer: &[Scope],
-    params: &[Value],
-) -> DbResult<Vec<TableRow>> {
-    let Some(f) = filter else { return Ok(rows) };
-    let mut out = Vec::new();
-    for row in rows {
-        if truth_of(&eval(db, f, schema, &row.values, outer, params)?) {
-            out.push(row);
-        }
-    }
-    Ok(out)
 }

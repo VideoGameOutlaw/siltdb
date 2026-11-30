@@ -3,6 +3,7 @@ mod btree_check;
 pub mod btree_node;
 pub mod buffer;
 pub mod heap;
+pub mod memvfs;
 pub mod overflow;
 pub mod page;
 pub mod store;

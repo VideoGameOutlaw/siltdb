@@ -5,7 +5,23 @@ use crate::storage::store::Storage;
 use crate::storage::vfs::Vfs;
 use crate::types::Value;
 
+use std::cmp::Ordering;
+
 pub type Key = Vec<Value>;
+
+/// No valid tree over 32-bit page ids is this tall; a deeper path is a cycle.
+const MAX_DEPTH: usize = 64;
+
+fn too_deep() -> DbError {
+    DbError::Corrupted("B-tree is too deep or has a cycle".into())
+}
+
+fn check_depth(depth: usize) -> DbResult<()> {
+    if depth > MAX_DEPTH {
+        return Err(too_deep());
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct BTree {
@@ -20,7 +36,6 @@ impl BTree {
             let mut page = guard.write();
             page.data.fill(0);
             page.set_kind(PAGE_BTREE_META);
-            page.seal();
         }
         let root = storage.alloc_page()?;
         {
@@ -64,13 +79,29 @@ impl BTree {
         let guard = storage.fetch(self.meta_page)?;
         let mut page = guard.write();
         page.write_u32(HEADER_SIZE, root.0);
-        page.seal();
         Ok(())
     }
 
     pub fn insert<V: Vfs>(&self, storage: &Storage<V>, key: Key, payload: &[u8]) -> DbResult<()> {
+        let size = key_len(&key);
+        if size > MAX_KEY {
+            return Err(DbError::Runtime(format!(
+                "index key is {size} bytes, the limit is {MAX_KEY}"
+            )));
+        }
+        // Most inserts fit in their leaf and need neither decoding nor changes
+        // to any other page.
+        let leaf = self.find_leaf(storage, &key)?;
+        {
+            let guard = storage.fetch(leaf)?;
+            let slot = locate(&guard.read(), &key)?;
+            let fits = !slot.found && slot.used + 6 + payload.len() + size <= PAGE_SIZE;
+            if fits && insert_in_place(&mut guard.write(), &slot, &key, payload) {
+                return Ok(());
+            }
+        }
         let root = self.root(storage)?;
-        let split = self.insert_rec(storage, root, key, payload)?;
+        let split = self.insert_rec(storage, root, key, payload, 0)?;
         if let Some((sep, right)) = split {
             let new_root = storage.alloc_page()?;
             {
@@ -103,7 +134,9 @@ impl BTree {
         page_id: PageId,
         key: Key,
         payload: &[u8],
+        depth: usize,
     ) -> DbResult<Option<(Key, PageId)>> {
+        check_depth(depth)?;
         let guard = storage.fetch(page_id)?;
         let mut page = guard.write();
         let mut node = read_node(&page)?;
@@ -158,7 +191,7 @@ impl BTree {
                 let child = children[idx];
                 drop(page);
                 drop(guard);
-                let split = self.insert_rec(storage, child, key, payload)?;
+                let split = self.insert_rec(storage, child, key, payload, depth + 1)?;
                 if let Some((sep, right)) = split {
                     let guard = storage.fetch(page_id)?;
                     let mut page = guard.write();
@@ -179,6 +212,15 @@ impl BTree {
                     }
                     let (left, mut new_right, promoted) = split_interior(node, page_id)?;
                     let right_id = storage.alloc_page()?;
+                    if let Node::Interior { children, .. } = &left {
+                        if children.contains(&right) {
+                            let g = storage.fetch(right)?;
+                            let mut p = g.write();
+                            let mut n = read_node(&p)?;
+                            n.set_parent(page_id);
+                            write_node(&mut p, &n)?;
+                        }
+                    }
                     new_right.set_parent(left.parent());
                     let right_children = match &new_right {
                         Node::Interior { children, .. } => children.clone(),
@@ -206,7 +248,8 @@ impl BTree {
 
     pub fn get<V: Vfs>(&self, storage: &Storage<V>, key: &Key) -> DbResult<Option<Vec<u8>>> {
         let mut current = self.root(storage)?;
-        loop {
+        for depth in 0.. {
+            check_depth(depth)?;
             let guard = storage.fetch(current)?;
             let page = guard.read();
             match read_node(&page)? {
@@ -223,10 +266,21 @@ impl BTree {
                 }
             }
         }
+        Err(too_deep())
     }
 
     pub fn delete<V: Vfs>(&self, storage: &Storage<V>, key: &Key) -> DbResult<bool> {
         let (path, leaf_id) = self.find_path(storage, key)?;
+        {
+            let guard = storage.fetch(leaf_id)?;
+            let slot = locate(&guard.read(), key)?;
+            if !slot.found {
+                return Ok(false);
+            }
+            if remove_in_place(&mut guard.write(), &slot) {
+                return Ok(true);
+            }
+        }
         let removed = {
             let guard = storage.fetch(leaf_id)?;
             let mut page = guard.write();
@@ -241,7 +295,7 @@ impl BTree {
                         removed = true;
                     }
                 }
-                _ => return Err(DbError::Internal("delete found an interior leaf".into())),
+                _ => return Err(DbError::Corrupted("delete found an interior leaf".into())),
             }
             if removed {
                 write_node(&mut page, &node)?;
@@ -262,18 +316,19 @@ impl BTree {
     ) -> DbResult<(Vec<PageId>, PageId)> {
         let mut path = Vec::new();
         let mut current = self.root(storage)?;
-        loop {
+        for depth in 0.. {
+            check_depth(depth)?;
             let guard = storage.fetch(current)?;
             let page = guard.read();
-            match read_node(&page)? {
-                Node::Leaf { .. } => return Ok((path, current)),
-                Node::Interior { keys, children, .. } => {
-                    let idx = keys.partition_point(|k| k <= key);
+            match child_for(&page, key)? {
+                Some(child) => {
                     path.push(current);
-                    current = children[idx];
+                    current = child;
                 }
+                None => return Ok((path, current)),
             }
         }
+        Err(too_deep())
     }
 
     fn rebalance<V: Vfs>(
@@ -306,12 +361,12 @@ impl BTree {
                 ..
             } = &mut parent
             else {
-                return Err(DbError::Internal("parent is a leaf".into()));
+                return Err(DbError::Corrupted("parent is a leaf".into()));
             };
             let idx = pchildren
                 .iter()
                 .position(|&c| c == child_id)
-                .ok_or_else(|| DbError::Internal("child missing from parent".into()))?;
+                .ok_or_else(|| DbError::Corrupted("child missing from parent".into()))?;
 
             let (sib_idx, is_right) = if idx + 1 < pchildren.len() {
                 (idx + 1, true)
@@ -326,13 +381,16 @@ impl BTree {
                 let page = guard.read();
                 read_node(&page)?
             };
-            let combined = child.size() + sibling.size() + 32;
-            let can_spare = sibling.size() > MIN_SIZE + 96;
-            if can_spare || combined > PAGE_SIZE {
-                self.redistribute_one(storage, &mut parent, idx, is_right)?;
-                let guard = storage.fetch(parent_id)?;
-                let mut page = guard.write();
-                write_node(&mut page, &parent)?;
+            if merged_size(&child, &sibling, &parent, idx.min(sib_idx)) > PAGE_SIZE {
+                if sibling.nkeys() >= 2
+                    && self.redistribute_one(storage, &mut parent, idx, is_right)?
+                {
+                    let guard = storage.fetch(parent_id)?;
+                    let mut page = guard.write();
+                    write_node(&mut page, &parent)?;
+                }
+                // Otherwise variable-length keys leave no legal move. A thin
+                // node is still a correct node.
                 break;
             }
             if is_right {
@@ -380,7 +438,7 @@ impl BTree {
         parent: &mut Node,
         idx: usize,
         is_right: bool,
-    ) -> DbResult<()> {
+    ) -> DbResult<bool> {
         let Node::Interior {
             keys: pkeys,
             children: pchildren,
@@ -405,6 +463,9 @@ impl BTree {
             let p = g.read();
             read_node(&p)?
         };
+        let sep_idx = if is_right { idx } else { idx - 1 };
+        let old_sep = pkeys[sep_idx].clone();
+        let mut moved_child = None;
         match (&mut child, &mut sibling, is_right) {
             (
                 Node::Leaf {
@@ -468,12 +529,7 @@ impl BTree {
                 ck.push(sep);
                 cc.push(sc.remove(0));
                 pkeys[idx] = sk.remove(0);
-                let moved = *cc.last().unwrap();
-                let g = storage.fetch(moved)?;
-                let mut p = g.write();
-                let mut n = read_node(&p)?;
-                n.set_parent(child_id);
-                write_node(&mut p, &n)?;
+                moved_child = cc.last().copied();
             }
             (
                 Node::Interior {
@@ -493,13 +549,22 @@ impl BTree {
                 let moved = sc.pop().unwrap();
                 cc.insert(0, moved);
                 pkeys[idx - 1] = sk.pop().unwrap();
-                let g = storage.fetch(moved)?;
-                let mut p = g.write();
-                let mut n = read_node(&p)?;
-                n.set_parent(child_id);
-                write_node(&mut p, &n)?;
+                moved_child = Some(moved);
             }
-            _ => return Err(DbError::Internal("sibling type mismatch".into())),
+            _ => return Err(DbError::Corrupted("sibling type mismatch".into())),
+        }
+        if child.size() > PAGE_SIZE || sibling.size() > PAGE_SIZE || parent.size() > PAGE_SIZE {
+            if let Node::Interior { keys, .. } = parent {
+                keys[sep_idx] = old_sep;
+            }
+            return Ok(false);
+        }
+        if let Some(moved) = moved_child {
+            let g = storage.fetch(moved)?;
+            let mut p = g.write();
+            let mut n = read_node(&p)?;
+            n.set_parent(child_id);
+            write_node(&mut p, &n)?;
         }
         {
             let g = storage.fetch(child_id)?;
@@ -511,7 +576,7 @@ impl BTree {
             let mut p = g.write();
             write_node(&mut p, &sibling)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -525,6 +590,15 @@ impl BTree {
         left_id: PageId,
         right_id: PageId,
     ) -> DbResult<()> {
+        let sep = match parent {
+            Node::Interior { keys, children, .. }
+                if sep_idx < keys.len() && sep_idx + 1 < children.len() =>
+            {
+                children.remove(sep_idx + 1);
+                keys.remove(sep_idx)
+            }
+            _ => return Err(DbError::Corrupted("merge without a separator".into())),
+        };
         match (&mut left, right) {
             (
                 Node::Leaf {
@@ -558,11 +632,7 @@ impl BTree {
                     ..
                 },
             ) => {
-                if let Node::Interior { keys: pkeys, .. } = parent {
-                    if sep_idx < pkeys.len() {
-                        keys.push(pkeys.remove(sep_idx));
-                    }
-                }
+                keys.push(sep);
                 keys.extend(rk);
                 children.extend(rc);
                 for &c in children.iter() {
@@ -574,14 +644,6 @@ impl BTree {
                 }
             }
             _ => return Err(DbError::Internal("merge type mismatch".into())),
-        }
-        if let Node::Interior { keys, children, .. } = parent {
-            if sep_idx < keys.len() {
-                keys.remove(sep_idx);
-            }
-            if sep_idx + 1 < children.len() {
-                children.remove(sep_idx + 1);
-            }
         }
         {
             let g = storage.fetch(left_id)?;
@@ -644,53 +706,57 @@ impl BTree {
         self.range(storage, None, None, None)
     }
 
-    pub fn range_prefix<V: Vfs>(
+    /// Visit payloads in key order: entries starting with `prefix`, or, when it
+    /// is empty, entries whose first value lies within the inclusive bounds.
+    pub fn scan_from<V: Vfs>(
         &self,
         storage: &Storage<V>,
         prefix: &[Value],
-        limit: Option<usize>,
-    ) -> DbResult<Vec<(Key, Vec<u8>)>> {
-        if prefix.is_empty() {
-            return self.range(storage, None, None, limit);
-        }
-        let lower = prefix.to_vec();
-        let mut out = Vec::new();
-        let cap = limit.unwrap_or(usize::MAX);
-        let mut current = self.find_leaf(storage, &lower)?;
+        lower: Option<&Value>,
+        upper: Option<&Value>,
+        mut visit: impl FnMut(&[u8]) -> DbResult<()>,
+    ) -> DbResult<()> {
+        let start: Key = if prefix.is_empty() {
+            lower.cloned().into_iter().collect()
+        } else {
+            prefix.to_vec()
+        };
+        let mut current = if start.is_empty() {
+            self.leftmost_leaf(storage)?
+        } else {
+            self.find_leaf(storage, &start)?
+        };
         let mut pages = 0usize;
-        while current.is_valid() && out.len() < cap {
+        while current.is_valid() {
             pages += 1;
             if pages > storage.page_count() as usize + 1 {
                 return Err(DbError::Corrupted("leaf chain cycle".into()));
             }
             let guard = storage.fetch(current)?;
             let page = guard.read();
-            let Node::Leaf {
-                keys, vals, next, ..
-            } = read_node(&page)?
-            else {
-                return Err(DbError::Corrupted("range hit an interior page".into()));
-            };
-            for (k, v) in keys.into_iter().zip(vals) {
-                if !key_starts_with(&k, prefix) {
-                    if k < lower {
-                        continue;
+            let mut leaf = LeafReader::new(&page)?;
+            while let Some((key, payload)) = leaf.next()? {
+                match key_order(key, &start)? {
+                    Ordering::Less => continue,
+                    Ordering::Greater if !prefix.is_empty() => return Ok(()),
+                    _ => {}
+                }
+                if let Some(up) = upper {
+                    if key_order(key, std::slice::from_ref(up))? == Ordering::Greater {
+                        return Ok(());
                     }
-                    return Ok(out);
                 }
-                out.push((k, v));
-                if out.len() >= cap {
-                    break;
-                }
+                visit(payload)?;
             }
-            current = next;
+            current = leaf.next_leaf();
         }
-        Ok(out)
+        Ok(())
     }
 
     fn leftmost_leaf<V: Vfs>(&self, storage: &Storage<V>) -> DbResult<PageId> {
         let mut current = self.root(storage)?;
-        loop {
+        for depth in 0.. {
+            check_depth(depth)?;
             let guard = storage.fetch(current)?;
             let page = guard.read();
             match read_node(&page)? {
@@ -698,20 +764,21 @@ impl BTree {
                 Node::Interior { children, .. } => current = children[0],
             }
         }
+        Err(too_deep())
     }
 
+    /// Leaf that holds the first entry not below `key`, or the leaf before it.
     fn find_leaf<V: Vfs>(&self, storage: &Storage<V>, key: &Key) -> DbResult<PageId> {
         let mut current = self.root(storage)?;
-        loop {
+        for depth in 0.. {
+            check_depth(depth)?;
             let guard = storage.fetch(current)?;
             let page = guard.read();
-            match read_node(&page)? {
-                Node::Leaf { .. } => return Ok(current),
-                Node::Interior { keys, children, .. } => {
-                    let idx = keys.partition_point(|k| k <= key);
-                    current = children[idx];
-                }
+            match child_for(&page, key)? {
+                Some(child) => current = child,
+                None => return Ok(current),
             }
         }
+        Err(too_deep())
     }
 }

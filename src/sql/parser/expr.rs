@@ -6,8 +6,23 @@ impl Parser {
     }
 
     pub(super) fn expr_bp(&mut self, min_bp: u8) -> DbResult<Expr> {
+        self.nested(|p| p.expr_bp_inner(min_bp))
+    }
+
+    fn expr_bp_inner(&mut self, min_bp: u8) -> DbResult<Expr> {
         let mut lhs = self.prefix()?;
+        let mut links = 0;
         loop {
+            // A long operator chain is a left-deep tree; the evaluator walks it
+            // recursively, so its length is bounded like any other depth.
+            links += if matches!(lhs, Expr::Binary { .. }) {
+                1
+            } else {
+                8
+            };
+            if links > MAX_CHAIN {
+                return Err(self.err_here("expression has too many operators in a row"));
+            }
             if min_bp <= 5 {
                 if self.is_kw("IS") {
                     self.next();
@@ -71,6 +86,22 @@ impl Parser {
                 }
                 if self.eat_kw("LIKE") {
                     let pattern = self.expr_bp(6)?;
+                    if self.eat_kw("ESCAPE") {
+                        let escape = self.expr_bp(6)?;
+                        lhs = Expr::Function {
+                            name: "like_escape".into(),
+                            args: vec![lhs, pattern, escape],
+                            distinct: false,
+                            star: false,
+                        };
+                        if negated {
+                            lhs = Expr::Unary {
+                                op: UnaryOp::Not,
+                                expr: Box::new(lhs),
+                            };
+                        }
+                        continue;
+                    }
                     lhs = Expr::Like {
                         expr: Box::new(lhs),
                         pattern: Box::new(pattern),
@@ -121,10 +152,14 @@ impl Parser {
                             .map_err(|_| self.err_here("invalid REAL literal"))?,
                     )
                 } else {
-                    Value::Integer(
-                        text.parse::<i64>()
-                            .map_err(|_| self.err_here("integer literal out of range"))?,
-                    )
+                    // An integer too large for 64 bits is read as a REAL.
+                    match text.parse::<i64>() {
+                        Ok(i) => Value::Integer(i),
+                        Err(_) => Value::Real(
+                            text.parse::<f64>()
+                                .map_err(|_| self.err_here("invalid integer literal"))?,
+                        ),
+                    }
                 };
                 Ok(Expr::Literal(value))
             }
@@ -156,6 +191,11 @@ impl Parser {
             }
             TokenKind::Symbol(Symbol::Minus) => {
                 self.next();
+                // The most negative integer has no positive counterpart.
+                if matches!(&self.peek().kind, TokenKind::Number(n) if n == "9223372036854775808") {
+                    self.next();
+                    return Ok(Expr::Literal(Value::Integer(i64::MIN)));
+                }
                 let e = self.expr_bp(13)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
@@ -205,6 +245,7 @@ impl Parser {
                         let ty_word = self.ident()?;
                         let ty = DataType::from_sql(&ty_word)
                             .ok_or_else(|| self.err_here("unknown cast type"))?;
+                        self.type_length()?;
                         self.expect_symbol(Symbol::RParen)?;
                         Ok(Expr::Cast {
                             expr: Box::new(e),
@@ -230,8 +271,9 @@ impl Parser {
     }
 
     pub(super) fn column_or_function(&mut self) -> DbResult<Expr> {
+        let quoted = matches!(self.peek().kind, TokenKind::QuotedIdent(_));
         let name = self.ident()?;
-        if is_clause_keyword(&name) {
+        if !quoted && is_clause_keyword(&name) {
             return Err(self.err_here("reserved keyword cannot be used as a column name"));
         }
         if self.eat_symbol(Symbol::LParen) {

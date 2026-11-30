@@ -43,14 +43,20 @@ Every page is exactly 4096 bytes.
 | 18 | 6 | reserved |
 | 24 | 4072 | page-type body |
 
-`Page::seal` writes the magic, zeroes the checksum field, computes CRC-32 over
-all 4096 bytes, and stores the checksum. `Page::verify` recomputes it. Every
-page read through the buffer pool is verified. A torn or edited page is an
-error, not a silently accepted value.
+`Page::seal` writes the magic and a CRC-32 of the page with the checksum field read as
+zero. Pages are sealed once, when a commit logs them, not on every change. Every page
+read from disk is verified, and a heap page also has its slot bounds checked, so even a
+page with a valid checksum and nonsense inside is an error rather than a panic.
 
-Page 0 is the database header. Its body stores the format version, the page
-count, and the five catalog roots (tables, columns, indexes, constraints,
-statistics). It is updated through the same WAL path as other pages.
+Page 0 is the database header. Its body stores the format version, the page count, the
+five catalog roots (tables, columns, indexes, constraints, statistics), and the last
+commit timestamp. It is part of every commit, so its LSN is the newest in the file: a
+database opened without its log continues from there. An existing file is initialised
+only if it is empty or holds an interrupted copy of the initial header; anything else is
+refused and left untouched.
+
+Version 2 files index NULL keys. A version 1 file is upgraded when it is opened, by
+rebuilding its indexes in one commit.
 
 ### Slotted heap page
 
@@ -61,7 +67,7 @@ a zero length retires the slot. Records grow up from the page header. RIDs are
 
 A heap record begins with `xmin: u64`, `xmax: u64`, flags, an overflow head
 page, and the data length. Values up to 600 bytes are inline. Larger values are
-written to a chain of overflow pages; each overflow page stores the next page
+written to a chain of overflow pages, at most 64 MiB in total; each overflow page stores the next page
 id, a 16-bit chunk length, and up to 4064 bytes. The chain is bounded and
 checked for cycles.
 
@@ -74,14 +80,14 @@ are linked in key order for range scans. Interior nodes hold separator keys and
 child page ids. Nodes are rebuilt when modified, which keeps the variable-length
 entry logic simple.
 
-Insertion splits a full node in half and promotes the middle key. Deletion
-borrows one entry from a sibling when the sibling can spare it, otherwise it
-merges the two nodes, removes the separator from the parent, and recursively
-repairs the parent. A secondary index stores row ids rather than row payloads,
-so a large row value lives in the heap overflow chain instead of an index node;
-the index key itself must still fit. The invariant checker used by the fuzz
-test verifies key order, separator bounds, child count, parent pointers, and the
-leaf chain.
+Insertion splits a full node in half and promotes the middle key. Keys are limited to
+990 bytes, so a node always holds at least four entries and both halves fit. Deletion
+merges an underfull node with a sibling when the result fits, counting the separator that
+comes down from the parent. Otherwise it borrows one entry, provided that the child, the
+sibling, and the parent with its new separator all still fit; with variable-length keys
+that is not a given, and then the thin node is left as it is. Lookups compare encoded keys
+in place. The invariant checker used by the fuzz tests verifies key order, separator
+bounds, child count, parent pointers, and the leaf chain.
 
 The catalog is stored in ordinary heap tables. It is rewritten as new system
 tables on each DDL or `ANALYZE`, then the five roots in page 0 are swapped
@@ -118,15 +124,21 @@ This is a **no-steal, redo-only** design. Uncommitted changes never reach the
 database file. Recovery does not need an undo pass: it discards any WAL suffix
 after the last complete commit or checkpoint, then replays committed page
 images in LSN order when the on-disk page is missing, torn, or older than the
-record. The WAL constructor truncates a torn tail before replay. This also
+record. Commit LSNs in a log are consecutive, and a commit is written only after the one
+before it is synced. A valid record two or more LSNs past the first broken one therefore
+proves damage rather than a torn tail, and the open fails. The WAL constructor truncates a torn tail before replay. This also
 prevents a later transaction from reusing a commit timestamp that appeared in
 an uncommitted tail.
 
-Checkpoints flush committed pages, fsync the database file, then create a
-new WAL containing a checkpoint record and atomically rename it over the old
-file. The WAL is compacted after recovery, on clean close, and whenever it
-reaches 1 MiB. Because the database pages are fsynced before the rename, a
-crash leaves either the old WAL or the compact checkpoint WAL; both recover.
+Checkpoints flush committed pages, fsync the database file, create a new WAL containing a
+checkpoint record, fsync it, rename it over the old file, and fsync the directory. Without
+the last step a power failure could bring the old directory entry back and lose commits
+that had been acknowledged into the new file. The WAL is compacted after recovery, on
+clean close, and whenever it reaches 1 MiB. A checkpoint that follows a commit and fails
+does not fail the commit.
+
+If fsync of the log fails, or the log cannot be truncated after a failed append, or a
+rename fails, the store refuses all further writes until it is reopened.
 
 The engine is single-threaded. The WAL API can append many records before one
 `sync`, and a single transaction already batches all its page records into one
@@ -136,15 +148,14 @@ fsync at the WAL/redo level.
 
 ### Crash model
 
-`tests/crash.rs` runs a workload and injects a crash before every write, fsync,
-and file-extension operation. It repeats the whole run for every injection
-point under two policies: keep all unsynced writes except a torn final write,
-and discard all unsynced writes. After recovery it checks that every reported
-commit is present and that no transaction is partially present. The in-memory
-VFS implements unsynced writes, torn writes, and durable state explicitly; the
-test touches every injection point in the workload. `tests/wal_checkpoint.rs`
-does the same for an explicit checkpoint and checks that the committed rows
-survive after every checkpoint write point.
+The in-memory VFS tracks, separately for file contents, lengths, and directory entries,
+what is live and what is durable. `tests/crash.rs` crashes before every write, fsync,
+rename, and extension, under two policies: keep all unsynced changes except a torn final
+write, and lose all of them. `tests/audit_storage.rs` adds a policy in which each unsynced
+write independently survives, vanishes, or is torn at a sector, on a workload of index
+splits, updates, vacuum, and checkpoints with an eight-frame pool. After each recovery the
+table must equal the last acknowledged state or the one in flight, the index must agree
+with the heap, and the tree must pass the invariant checker.
 
 ## Buffer pool
 
@@ -155,8 +166,8 @@ yet covered by a durable WAL commit are not evictable; the pool grows when every
 frame is pinned or unflushable. Evicting a dirty frame seals and writes it.
 
 The buffer pool snapshots a page on its first write inside a commit. If applying
-a commit fails, those before-images restore the pages and the allocated page
-count, and the WAL is truncated back to the start of the failed attempt.
+a commit fails, those before-images restore the pages, frames of pages allocated
+on the way are dropped, the page count is reset, and the WAL is truncated back to the start of the failed attempt.
 
 ## MVCC and isolation
 
@@ -168,19 +179,19 @@ the current durable commit timestamp `S`. A stored version is visible when:
 (xmin == 0 or xmin <= S) and (xmax == 0 or xmax > S)
 ```
 
-Transactions buffer their writes. Reads evaluate the latest committed state at
-the transaction snapshot, then overlay the transaction's own inserts, updates,
-and deletes. `COMMIT` re-reads every updated or deleted row and aborts with
-`SerializationFailure` if its `(xmin, xmax)` changed. This is
-first-committer-wins snapshot isolation. It prevents dirty reads, lost updates,
-and non-repeatable reads. Write skew and predicate write skew are allowed, as
-they are under plain snapshot isolation; `tests/isolation.rs` documents both
-behaviour and the write-skew case.
+Transactions buffer their writes in maps keyed by table and row. Scans and index scans
+evaluate the snapshot and overlay those writes. Each statement keeps an undo list, so one
+that fails inside a transaction leaves the buffer as it found it. `COMMIT` re-reads every
+updated or deleted row and aborts with `SerializationFailure` if its `(xmin, xmax)`
+changed: first-committer-wins snapshot isolation. It prevents dirty reads, lost updates,
+and non-repeatable reads. Write skew is allowed, and `tests/isolation.rs` documents it.
 
-Uniqueness is checked against the would-be final state of the table at commit.
-Foreign keys are checked by scanning both sides and requiring every non-null
-child key to have a parent; `ON DELETE`/`ON UPDATE` actions are not implemented,
-so the effective behaviour is `RESTRICT`.
+Constraint work at commit is proportional to the rows touched. Each new unique key is
+looked up in its index, ignoring dead versions and rows this transaction replaces. For
+foreign keys, new child rows look for their parent, and removed parent keys look for
+remaining children, in the latest committed state plus the transaction's own writes;
+a few keys use an index, many use one scan. The effective referential action is
+`RESTRICT`.
 
 `VACUUM` removes versions with a non-zero `xmax` older than the oldest active
 snapshot, deletes their exact composite index entries, frees overflow chains,
@@ -199,14 +210,17 @@ parser never panics.
 The planner:
 
 - splits `WHERE` into conjuncts and pushes single-table predicates into scans;
-- chooses an index when a leading index column has an equality, or a lower
-  bound from `>`/`>=`;
+- chooses an index for equality on leading columns, with literals, parameters, or, in a
+  correlated subquery, columns of the enclosing query; or for a range on the first column
+  that keeps at most a quarter of the rows;
 - estimates selectivity from `ANALYZE` histograms (minimum, maximum, null count,
   exact distinct count, and equi-depth cumulative buckets);
-- enumerates left-deep join orders for up to eight inner-join inputs with a
-  dynamic program, then falls back to source order;
-- selects hash join for equi-joins, index nested loop when the inner scan has a
-  usable index, merge join for large inputs, and nested loop otherwise;
+- estimates an equi-join as `left * right / distinct keys`, and enumerates left-deep join
+  orders for up to eight inner inputs with a dynamic program over total cost; beyond that
+  it joins connected inputs in source order;
+- uses an index nested loop when the outer side is small or a quarter of the inner, merge
+  join for equi-joins with more than 400 estimated rows on both sides, hash join for other
+  equi-joins, and nested loop otherwise;
 - handles `ORDER BY` columns that are not in the select list by appending hidden
   projection columns, sorting, and truncating them afterwards.
 
@@ -216,23 +230,13 @@ expressions in a separate module. Aggregates support `COUNT`, `SUM`, `AVG`,
 files through the same VFS when more than 4096 rows are sorted, then performs a
 k-way merge. `EXPLAIN ANALYZE` reports per-operator row counts and elapsed time.
 
-Subqueries are executed by the same planner and executor with an outer-scope
-stack, so `IN`, `EXISTS`, and scalar subqueries can be correlated. CTEs are
-non-recursive; a recursive reference is rejected.
+Nested SELECTs run through the same planner and executor with the rows of the enclosing
+queries in scope. Plans are kept for the statement. While one runs, the executor records
+the outermost enclosing level it reads; if it reads none, the result cannot depend on the
+outer row and is reused, with a hash set for `IN`. CTE definitions are copied into the
+subqueries of their statement so that they are in scope there. Parsing bounds nesting and
+operator chains so that later recursion fits a 2 MiB stack.
 
 ## Known limits
 
-- The database file grows with history; dropping a table or index
-  does not reuse its pages. Vacuum reclaims row versions but not whole pages.
-- DDL is autocommit and rejected while any transaction is open.
-- Index keys must fit in one B+tree node. Large column values overflow through
-  heap overflow pages, but an index on a multi-kilobyte value can exceed the
-  node size and fail the insert.
-- Everything runs in one process and one thread. There is no network protocol,
-  no write-ahead group commit queue, and no backup tool.
-- The executor materialises each operator, so a very large query can use a lot
-  of memory before the sort spill threshold helps.
-- `ON DELETE`/`ON UPDATE` referential actions, recursive CTEs, window functions,
-  and `ALTER TABLE` are not implemented.
-- The shell uses line input from the standard library. History is available via
-  `.history` and `!N`; arrow-key editing is not implemented.
+See the Limitations section of the [README](../README.md).

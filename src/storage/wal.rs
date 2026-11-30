@@ -65,7 +65,7 @@ impl<V: Vfs> Wal<V> {
             file.sync_all()?;
         }
         let max_lsn = records.iter().map(|r| r.lsn()).max().unwrap_or(0);
-        let next_lsn = max_lsn.max(safe_len).saturating_add(1);
+        let next_lsn = max_lsn.saturating_add(1);
         file.seek(SeekFrom::Start(safe_len))?;
         Ok((
             Wal {
@@ -151,8 +151,11 @@ impl<V: Vfs> Wal<V> {
         self.end
     }
 
-    pub fn truncate(&mut self, offset: u64) -> DbResult<()> {
+    /// Take back a failed commit. Its LSN is reused, which keeps LSNs in a log
+    /// consecutive; recovery relies on that to tell damage from a torn tail.
+    pub fn truncate(&mut self, offset: u64, lsn: u64) -> DbResult<()> {
         self.file.set_len(offset)?;
+        self.next_lsn = lsn;
         self.end = offset;
         self.file.seek(SeekFrom::Start(offset))?;
         Ok(())
@@ -167,56 +170,69 @@ fn scan<F: VfsFile>(file: &mut F) -> DbResult<(Vec<WalRecord>, u64, u64)> {
     let mut records = Vec::new();
     let mut pos = 0usize;
     let mut safe_len = 0u64;
-    while pos + REC_HEADER <= all.len() {
-        let payload_len = u32::from_le_bytes(all[pos..pos + 4].try_into().unwrap()) as usize;
-        if payload_len > MAX_RECORD || pos + REC_HEADER + payload_len > all.len() {
-            break;
+    let mut safe_lsn = 0u64;
+    while let Some((record, end)) = parse_record(&all, pos) {
+        let complete = !matches!(record, WalRecord::Page { .. });
+        if complete {
+            safe_len = end as u64;
+            safe_lsn = record.lsn();
         }
-        let stored_crc = u32::from_le_bytes(all[pos + 4..pos + 8].try_into().unwrap());
-        let end = pos + REC_HEADER + payload_len;
-        if crc32(&all[pos + 8..end]) != stored_crc {
-            break;
-        }
-        let lsn = u64::from_le_bytes(all[pos + 8..pos + 16].try_into().unwrap());
-        let cts = u64::from_le_bytes(all[pos + 16..pos + 24].try_into().unwrap());
-        let typ = all[pos + 24];
-        let payload = &all[pos + REC_HEADER..end];
-        let record = match typ {
-            REC_PAGE => {
-                if payload.len() < PAGE_SIZE + 4 {
-                    break;
-                }
-                let page_id = PageId(u32::from_le_bytes(payload[0..4].try_into().unwrap()));
-                WalRecord::Page {
-                    lsn,
-                    cts,
-                    page_id,
-                    image: payload[4..].to_vec(),
-                }
-            }
-            REC_COMMIT => WalRecord::Commit { lsn, cts },
-            REC_CHECKPOINT => {
-                if payload.len() < 20 {
-                    break;
-                }
-                WalRecord::Checkpoint {
-                    lsn,
-                    cts,
-                    durable_lsn: u64::from_le_bytes(payload[0..8].try_into().unwrap()),
-                    page_count: u32::from_le_bytes(payload[16..20].try_into().unwrap()),
-                }
-            }
-            _ => break,
-        };
-        let complete = matches!(
-            record,
-            WalRecord::Commit { .. } | WalRecord::Checkpoint { .. }
-        );
         records.push(record);
         pos = end;
-        if complete {
-            safe_len = pos as u64;
+    }
+    // The commit in flight at a crash can be torn anywhere, but the one after
+    // it is never written before it is synced. Two commits past the last whole
+    // one mean that an acknowledged commit has been damaged since.
+    let mut at = pos + 1;
+    while at + REC_HEADER <= all.len() {
+        if let Some((record, _)) = parse_record(&all, at) {
+            if safe_lsn > 0 && record.lsn() >= safe_lsn + 2 {
+                return Err(DbError::Corrupted(format!(
+                    "log is damaged at byte {pos}, before commits that follow it"
+                )));
+            }
         }
+        at += 1;
     }
     Ok((records, pos as u64, safe_len))
+}
+
+/// The record at `pos` and the offset after it, if it is whole.
+fn parse_record(all: &[u8], pos: usize) -> Option<(WalRecord, usize)> {
+    let header = all.get(pos..pos + REC_HEADER)?;
+    let payload_len = u32::from_le_bytes(header[0..4].try_into().ok()?) as usize;
+    let typ = header[24];
+    let expected = match typ {
+        REC_PAGE => PAGE_SIZE + 4,
+        REC_COMMIT => 0,
+        REC_CHECKPOINT => 20,
+        _ => return None,
+    };
+    if payload_len != expected {
+        return None;
+    }
+    let end = pos + REC_HEADER + payload_len;
+    let body = all.get(pos + 8..end)?;
+    if crc32(body) != u32::from_le_bytes(header[4..8].try_into().ok()?) {
+        return None;
+    }
+    let lsn = u64::from_le_bytes(header[8..16].try_into().ok()?);
+    let cts = u64::from_le_bytes(header[16..24].try_into().ok()?);
+    let payload = &all[pos + REC_HEADER..end];
+    let record = match typ {
+        REC_PAGE => WalRecord::Page {
+            lsn,
+            cts,
+            page_id: PageId(u32::from_le_bytes(payload[0..4].try_into().ok()?)),
+            image: payload[4..].to_vec(),
+        },
+        REC_COMMIT => WalRecord::Commit { lsn, cts },
+        _ => WalRecord::Checkpoint {
+            lsn,
+            cts,
+            durable_lsn: u64::from_le_bytes(payload[0..8].try_into().ok()?),
+            page_count: u32::from_le_bytes(payload[16..20].try_into().ok()?),
+        },
+    };
+    Some((record, end))
 }

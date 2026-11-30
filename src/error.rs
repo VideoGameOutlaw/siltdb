@@ -9,10 +9,15 @@ pub enum DbError {
     NotFound(String),
     DuplicateKey(String),
     ConstraintViolation(String),
-    ParseError { message: String, position: usize },
+    ParseError {
+        message: String,
+        position: usize,
+    },
     Runtime(String),
     Internal(String),
     SerializationFailure,
+    /// Another process (or another handle) has the database open.
+    Locked(String),
 }
 
 impl fmt::Display for DbError {
@@ -29,6 +34,9 @@ impl fmt::Display for DbError {
             }
             DbError::Runtime(msg) => write!(f, "{msg}"),
             DbError::Internal(msg) => write!(f, "internal error: {msg}"),
+            DbError::Locked(path) => {
+                write!(f, "{path} is in use by another process")
+            }
             DbError::SerializationFailure => {
                 write!(f, "could not serialize access due to concurrent update")
             }

@@ -91,16 +91,13 @@ impl Page {
 
     pub fn seal(&mut self) {
         self.data[0..4].copy_from_slice(&PAGE_MAGIC);
-        self.data[CHECKSUM_OFF..CHECKSUM_OFF + 4].copy_from_slice(&0u32.to_le_bytes());
-        let crc = crc32(&self.data);
+        let crc = page_crc(&self.data);
         self.data[CHECKSUM_OFF..CHECKSUM_OFF + 4].copy_from_slice(&crc.to_le_bytes());
     }
 
     pub fn verify(&self) -> bool {
         let stored = self.checksum();
-        let mut copy = self.data.clone();
-        copy[CHECKSUM_OFF..CHECKSUM_OFF + 4].copy_from_slice(&0u32.to_le_bytes());
-        stored != 0 && crc32(&copy) == stored && self.data[0..4] == PAGE_MAGIC
+        self.data[0..4] == PAGE_MAGIC && page_crc(&self.data) == stored
     }
 
     pub fn read_u16(&self, off: usize) -> u16 {
@@ -132,14 +129,64 @@ impl Page {
     }
 }
 
-pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
+/// CRC-32 (IEEE, reflected) lookup tables for the slicing-by-8 method.
+const CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = (crc & 1).wrapping_neg();
             crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            bit += 1;
         }
+        t[0][i] = crc;
+        i += 1;
     }
-    !crc
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev >> 8) ^ t[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+/// Feed more bytes into a running (non-inverted) CRC state.
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    let t = &CRC_TABLES;
+    let mut chunks = data.chunks_exact(8);
+    for c in &mut chunks {
+        let lo = crc ^ u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        crc = t[7][(lo & 0xFF) as usize]
+            ^ t[6][(lo >> 8 & 0xFF) as usize]
+            ^ t[5][(lo >> 16 & 0xFF) as usize]
+            ^ t[4][(lo >> 24) as usize]
+            ^ t[3][c[4] as usize]
+            ^ t[2][c[5] as usize]
+            ^ t[1][c[6] as usize]
+            ^ t[0][c[7] as usize];
+    }
+    for &b in chunks.remainder() {
+        crc = (crc >> 8) ^ t[0][((crc ^ b as u32) & 0xFF) as usize];
+    }
+    crc
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, data)
+}
+
+/// Page checksum: CRC-32 of the page with the checksum field read as zero.
+fn page_crc(data: &[u8]) -> u32 {
+    let mut crc = crc32_update(0xFFFF_FFFF, &data[..CHECKSUM_OFF]);
+    crc = crc32_update(crc, &[0u8; 4]);
+    !crc32_update(crc, &data[CHECKSUM_OFF + 4..])
 }

@@ -20,7 +20,6 @@ fn main() {
     let _ = std::fs::remove_file(format!("{path}.wal"));
 
     println!("siltdb write/read benchmark");
-    println!("machine: Intel Xeon E5-1680 v2 @ 3.00 GHz, 8 cores");
     println!(
         "build: {}",
         if cfg!(debug_assertions) {
@@ -120,6 +119,65 @@ fn main() {
         result.rows.len(),
         agg_secs,
         ROWS as f64 / agg_secs
+    );
+
+    db.execute("CREATE TABLE dim (grp INTEGER PRIMARY KEY, label TEXT)")
+        .expect("create dim");
+    for g in 0..GROUPS {
+        db.execute_params(
+            "INSERT INTO dim VALUES (?, ?)",
+            &[Value::Integer(g), Value::Text(format!("group-{g}"))],
+        )
+        .expect("insert dim");
+    }
+    let mut timed = |name: &str, sql: &str| {
+        let start = Instant::now();
+        let result = db.execute(sql).expect(name);
+        println!(
+            "{name:<24} {:>8.3} s   first row: {}",
+            start.elapsed().as_secs_f64(),
+            result.rows[0][0]
+        );
+    };
+    timed(
+        "join 50k x 100",
+        "SELECT count(*) FROM bench JOIN dim ON bench.grp = dim.grp WHERE dim.label <> 'x'",
+    );
+    timed(
+        "self join 50k x 50k",
+        "SELECT count(*) FROM bench AS a JOIN bench AS b ON a.id = b.id WHERE a.score < b.id",
+    );
+    timed(
+        "3-way join",
+        "SELECT count(*) FROM bench AS a JOIN bench AS b ON a.id = b.id \
+         JOIN dim ON b.grp = dim.grp WHERE dim.grp < 5",
+    );
+    timed(
+        "uncorrelated IN",
+        "SELECT count(*) FROM bench WHERE grp IN (SELECT grp FROM dim WHERE grp > 50)",
+    );
+    timed(
+        "correlated EXISTS",
+        "SELECT count(*) FROM bench AS b WHERE id < 5000 AND EXISTS \
+         (SELECT 1 FROM dim WHERE dim.grp = b.grp AND dim.grp < 50)",
+    );
+    timed(
+        "sort 50k",
+        "SELECT score FROM bench ORDER BY score DESC, id",
+    );
+
+    let start = Instant::now();
+    for id in 0..200i64 {
+        db.execute_params(
+            "INSERT INTO bench VALUES (?, 1, 'auto', 0.0)",
+            &[Value::Integer(ROWS + id)],
+        )
+        .expect("autocommit insert");
+    }
+    println!(
+        "autocommit    {:>7} rows in {:>8.3} s",
+        200,
+        start.elapsed().as_secs_f64()
     );
 
     let start = Instant::now();

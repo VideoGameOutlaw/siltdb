@@ -1,3 +1,4 @@
+mod ddl;
 mod expr;
 use crate::error::{DbError, DbResult};
 use crate::sql::ast::*;
@@ -31,7 +32,16 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     param_count: usize,
+    depth: usize,
 }
+
+/// Nesting limit for parentheses, subqueries and other recursive syntax. Keeps
+/// parsing, planning and evaluation within a 2 MiB thread stack.
+const MAX_NESTING: usize = 48;
+/// Limit on chained operators. They build left-deep trees.
+const MAX_CHAIN: usize = 400;
+/// Limit on joins and UNION terms, whose plans are executed recursively.
+const MAX_LINKS: usize = 64;
 
 impl Parser {
     pub fn new(sql: &str) -> DbResult<Parser> {
@@ -39,7 +49,18 @@ impl Parser {
             tokens: tokenize(sql)?,
             pos: 0,
             param_count: 0,
+            depth: 0,
         })
+    }
+
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> DbResult<T>) -> DbResult<T> {
+        if self.depth >= MAX_NESTING {
+            return Err(self.err_here("statement is nested too deeply"));
+        }
+        self.depth += 1;
+        let result = f(self);
+        self.depth -= 1;
+        result
     }
 
     fn peek(&self) -> &Token {
@@ -150,6 +171,10 @@ impl Parser {
     }
 
     fn statement(&mut self) -> DbResult<Statement> {
+        self.nested(Self::statement_inner)
+    }
+
+    fn statement_inner(&mut self) -> DbResult<Statement> {
         if self.eat_kw("EXPLAIN") {
             let analyze = self.eat_kw("ANALYZE");
             let stmt = self.statement()?;
@@ -201,191 +226,6 @@ impl Parser {
             return Ok(Statement::Analyze { table });
         }
         Err(self.err_here("expected a SQL statement"))
-    }
-
-    fn create(&mut self) -> DbResult<Statement> {
-        let unique = self.eat_kw("UNIQUE");
-        if self.eat_kw("TABLE") {
-            if unique {
-                return Err(self.err_here("UNIQUE is not valid before TABLE"));
-            }
-            return self.create_table();
-        }
-        if self.eat_kw("INDEX") {
-            return self.create_index(unique);
-        }
-        Err(self.err_here("expected TABLE or INDEX after CREATE"))
-    }
-
-    fn create_table(&mut self) -> DbResult<Statement> {
-        let if_not_exists = self.eat_if_not_exists();
-        let name = self.ident()?;
-        self.expect_symbol(Symbol::LParen)?;
-        let mut columns = Vec::new();
-        let mut constraints = Vec::new();
-        loop {
-            self.eat_kw("CONSTRAINT");
-            if self.is_kw("PRIMARY")
-                || self.is_kw("UNIQUE")
-                || self.is_kw("CHECK")
-                || self.is_kw("FOREIGN")
-            {
-                constraints.push(self.table_constraint()?);
-            } else {
-                if self.eat_kw("CONSTRAINT") {
-                    let _ = self.ident()?;
-                }
-                columns.push(self.column_def()?);
-            }
-            if !self.eat_symbol(Symbol::Comma) {
-                break;
-            }
-        }
-        self.expect_symbol(Symbol::RParen)?;
-        Ok(Statement::CreateTable(CreateTable {
-            name,
-            if_not_exists,
-            columns,
-            constraints,
-        }))
-    }
-
-    fn eat_if_not_exists(&mut self) -> bool {
-        if self.is_kw("IF") && self.peek_kw(1, "NOT") && self.peek_kw(2, "EXISTS") {
-            self.next();
-            self.next();
-            self.next();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn eat_if_exists(&mut self) -> bool {
-        if self.is_kw("IF") && self.peek_kw(1, "EXISTS") {
-            self.next();
-            self.next();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn column_def(&mut self) -> DbResult<ColumnDef> {
-        let name = self.ident()?;
-        let ty_word = self.ident()?;
-        let ty_text = if ty_word == "double" && self.is_kw("PRECISION") {
-            self.next();
-            "double precision".to_string()
-        } else {
-            ty_word
-        };
-        let ty = DataType::from_sql(&ty_text)
-            .ok_or_else(|| self.err_here(&format!("unknown type {ty_text}")))?;
-        let mut constraints = Vec::new();
-        loop {
-            if self.eat_kw("NOT") {
-                self.expect_kw("NULL")?;
-                constraints.push(ColumnConstraint::NotNull);
-            } else if self.eat_kw("NULL") {
-                constraints.push(ColumnConstraint::Null);
-            } else if self.eat_kw("PRIMARY") {
-                self.expect_kw("KEY")?;
-                constraints.push(ColumnConstraint::PrimaryKey);
-            } else if self.eat_kw("UNIQUE") {
-                constraints.push(ColumnConstraint::Unique);
-            } else if self.eat_kw("DEFAULT") {
-                let expr = self.expr()?;
-                constraints.push(ColumnConstraint::Default(expr));
-            } else if self.eat_kw("CHECK") {
-                self.expect_symbol(Symbol::LParen)?;
-                let expr = self.expr()?;
-                self.expect_symbol(Symbol::RParen)?;
-                constraints.push(ColumnConstraint::Check(expr));
-            } else if self.eat_kw("REFERENCES") {
-                constraints.push(ColumnConstraint::References(self.ref_spec()?));
-            } else if self.eat_kw("CONSTRAINT") {
-                let _ = self.ident()?;
-            } else {
-                break;
-            }
-        }
-        Ok(ColumnDef {
-            name,
-            ty,
-            constraints,
-        })
-    }
-
-    fn ref_spec(&mut self) -> DbResult<RefSpec> {
-        let table = self.ident()?;
-        let mut columns = Vec::new();
-        if self.eat_symbol(Symbol::LParen) {
-            columns = self.ident_list()?;
-            self.expect_symbol(Symbol::RParen)?;
-        }
-        Ok(RefSpec { table, columns })
-    }
-
-    fn table_constraint(&mut self) -> DbResult<TableConstraint> {
-        if self.eat_kw("PRIMARY") {
-            self.expect_kw("KEY")?;
-            self.expect_symbol(Symbol::LParen)?;
-            let cols = self.ident_list()?;
-            self.expect_symbol(Symbol::RParen)?;
-            return Ok(TableConstraint::PrimaryKey(cols));
-        }
-        if self.eat_kw("UNIQUE") {
-            self.expect_symbol(Symbol::LParen)?;
-            let cols = self.ident_list()?;
-            self.expect_symbol(Symbol::RParen)?;
-            return Ok(TableConstraint::Unique(cols));
-        }
-        if self.eat_kw("CHECK") {
-            self.expect_symbol(Symbol::LParen)?;
-            let expr = self.expr()?;
-            self.expect_symbol(Symbol::RParen)?;
-            return Ok(TableConstraint::Check(expr));
-        }
-        self.expect_kw("FOREIGN")?;
-        self.expect_kw("KEY")?;
-        self.expect_symbol(Symbol::LParen)?;
-        let columns = self.ident_list()?;
-        self.expect_symbol(Symbol::RParen)?;
-        self.expect_kw("REFERENCES")?;
-        let reference = self.ref_spec()?;
-        Ok(TableConstraint::ForeignKey { columns, reference })
-    }
-
-    fn create_index(&mut self, unique: bool) -> DbResult<Statement> {
-        let if_not_exists = self.eat_if_not_exists();
-        let name = self.ident()?;
-        self.expect_kw("ON")?;
-        let table = self.ident()?;
-        self.expect_symbol(Symbol::LParen)?;
-        let columns = self.ident_list()?;
-        self.expect_symbol(Symbol::RParen)?;
-        Ok(Statement::CreateIndex(CreateIndex {
-            name,
-            table,
-            columns,
-            unique,
-            if_not_exists,
-        }))
-    }
-
-    fn drop_stmt(&mut self) -> DbResult<Statement> {
-        if self.eat_kw("TABLE") {
-            let if_exists = self.eat_if_exists();
-            let name = self.ident()?;
-            Ok(Statement::DropTable { name, if_exists })
-        } else if self.eat_kw("INDEX") {
-            let if_exists = self.eat_if_exists();
-            let name = self.ident()?;
-            Ok(Statement::DropIndex { name, if_exists })
-        } else {
-            Err(self.err_here("expected TABLE or INDEX after DROP"))
-        }
     }
 
     fn insert(&mut self) -> DbResult<Statement> {
@@ -470,6 +310,10 @@ impl Parser {
     }
 
     fn select(&mut self) -> DbResult<Select> {
+        self.nested(Self::select_inner)
+    }
+
+    fn select_inner(&mut self) -> DbResult<Select> {
         let mut with = Vec::new();
         if self.eat_kw("WITH") {
             loop {
@@ -534,7 +378,12 @@ impl Parser {
 
     fn set_expr(&mut self) -> DbResult<SetExpr> {
         let mut left = SetExpr::Select(Box::new(self.select_core()?));
+        let mut links = 0;
         while self.eat_kw("UNION") {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(self.err_here("too many UNION terms"));
+            }
             let all = self.eat_kw("ALL");
             if !all {
                 self.eat_kw("DISTINCT");
@@ -624,7 +473,12 @@ impl Parser {
 
     fn parse_from_item(&mut self) -> DbResult<FromItem> {
         let mut item = self.parse_from_primary()?;
+        let mut links = 0;
         loop {
+            links += 1;
+            if links > MAX_LINKS {
+                return Err(self.err_here("too many joins"));
+            }
             let kind = if self.eat_kw("JOIN") {
                 JoinKind::Inner
             } else if self.eat_kw("INNER") {

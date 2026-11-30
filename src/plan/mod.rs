@@ -1,3 +1,5 @@
+pub mod bind;
+pub mod cte;
 pub mod planner;
 pub mod stats;
 
@@ -55,8 +57,13 @@ pub enum JoinMethod {
 #[derive(Clone, Debug)]
 pub struct IndexScan {
     pub index: String,
-    pub lower: Option<Vec<Value>>,
-    pub prefix: Option<Vec<Value>>,
+    /// Equality values for the leading columns: literals, parameters, or
+    /// columns of an enclosing query.
+    pub prefix: Vec<Expr>,
+    /// Inclusive bounds on the first column when `prefix` is empty. The scan's
+    /// filter still decides strictness.
+    pub lower: Option<Value>,
+    pub upper: Option<Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

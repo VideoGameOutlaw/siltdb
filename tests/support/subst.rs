@@ -130,7 +130,9 @@ pub(super) fn subst_expr(expr: &Expr, schema: &[(Option<String>, String)], row: 
         }
     }
     match expr {
-        Expr::Column { .. } | Expr::Literal(_) | Expr::Parameter(_) => expr.clone(),
+        Expr::Column { .. } | Expr::Slot { .. } | Expr::Literal(_) | Expr::Parameter(_) => {
+            expr.clone()
+        }
         Expr::Unary { op, expr } => Expr::Unary {
             op: *op,
             expr: Box::new(subst_expr(expr, schema, row)),

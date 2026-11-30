@@ -1,12 +1,15 @@
 use crate::error::{DbError, DbResult};
 use crate::storage::buffer::{BufferGuard, BufferPool};
-use crate::storage::page::{Page, PageId, HEADER_SIZE, PAGE_META};
+use crate::storage::page::{Page, PageId, HEADER_SIZE, PAGE_MAGIC, PAGE_META, PAGE_SIZE};
 use crate::storage::vfs::Vfs;
 use crate::storage::wal::{Wal, WalRecord};
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap};
 
-pub const VERSION: u32 = 1;
+/// Version 2 stores index entries for rows with NULL key columns. Version 1
+/// files are upgraded on open by rebuilding their indexes.
+pub const VERSION: u32 = 2;
 const ROOT_COUNT: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,7 +26,13 @@ pub struct DbHeader {
     pub version: u32,
     pub page_count: u32,
     pub roots: [u32; ROOT_COUNT],
+    /// Timestamp of the last commit. Together with the page's own LSN this
+    /// makes a cleanly closed database file complete without its log.
+    pub commit_ts: u64,
 }
+
+/// Offset of `commit_ts` within the header body.
+const H_COMMIT_TS: usize = 8 + ROOT_COUNT * 4 + 4;
 
 impl DbHeader {
     fn new() -> Self {
@@ -31,6 +40,7 @@ impl DbHeader {
             version: VERSION,
             page_count: 0,
             roots: [0; ROOT_COUNT],
+            commit_ts: 0,
         }
     }
 
@@ -54,6 +64,7 @@ impl DbHeader {
             version,
             page_count,
             roots,
+            commit_ts: page.read_u64(b + H_COMMIT_TS),
         })
     }
 
@@ -65,7 +76,28 @@ impl DbHeader {
         for (i, root) in self.roots.iter().enumerate() {
             page.write_u32(b + 8 + i * 4, *root);
         }
+        page.write_u64(b + H_COMMIT_TS, self.commit_ts);
     }
+}
+
+fn initial_header() -> (DbHeader, Page) {
+    let mut page = Page::new(PAGE_META);
+    let mut header = DbHeader::new();
+    header.page_count = 1;
+    header.write(&mut page);
+    page.seal();
+    (header, page)
+}
+
+/// True if the first page is what an interrupted creation can leave behind:
+/// nothing, zeros, or a torn copy of the initial header. Anything else belongs
+/// to someone and must not be overwritten.
+fn is_unfinished(prefix: &[u8]) -> bool {
+    let (_, page) = initial_header();
+    prefix
+        .iter()
+        .zip(&page.data)
+        .all(|(b, expected)| *b == 0 || b == expected)
 }
 
 pub struct Storage<V: Vfs> {
@@ -78,6 +110,11 @@ pub struct Storage<V: Vfs> {
     next_cts: Cell<u64>,
     durable_cts: Cell<u64>,
     free_pages: RefCell<Vec<PageId>>,
+    /// Heap pages that vacuum made room in, by heap. A hint only: it is not
+    /// stored, and an entry is checked before it is used.
+    space: RefCell<HashMap<PageId, BTreeSet<PageId>>>,
+    /// Set when the log state on disk is unknown; every later write is refused.
+    poisoned: Cell<bool>,
 }
 
 pub const WAL_CHECKPOINT_BYTES: u64 = 1 << 20;
@@ -86,7 +123,15 @@ impl<V: Vfs> Storage<V> {
     pub fn open(vfs: V, path: &str, pool_size: Option<usize>) -> DbResult<Self> {
         let wal_path = format!("{path}.wal");
         let pool = BufferPool::open(vfs.clone(), path, pool_size)?;
-        let (wal, records) = Wal::open(&vfs, &wal_path)?;
+        let prefix = pool.raw_prefix()?;
+        if !vfs.exists(&wal_path) && !prefix.starts_with(&PAGE_MAGIC) && !is_unfinished(&prefix) {
+            return Err(DbError::Corrupted(format!(
+                "{path} is not a SiltDB database"
+            )));
+        }
+        let file_len = pool.file_len()?;
+        let (mut wal, records) = Wal::open(&vfs, &wal_path)?;
+        vfs.sync_parent(path)?;
 
         let mut committed = std::collections::HashSet::new();
         let mut max_commit_lsn = 0u64;
@@ -145,14 +190,17 @@ impl<V: Vfs> Storage<V> {
         pool.sync()?;
 
         let header = match pool.recovery_read(PageId(0))? {
-            Some(page) if page.verify() && page.kind() == PAGE_META => DbHeader::parse(&page)?,
+            Some(page) if page.kind() == PAGE_META => {
+                // The header is part of every commit, so no page has a newer
+                // LSN. A log that starts over must continue from here.
+                wal.set_next_lsn(page.lsn().saturating_add(1));
+                let lsn = pool.durable_lsn().max(page.lsn());
+                pool.set_durable_lsn(lsn);
+                DbHeader::parse(&page)?
+            }
             _ => {
-                if committed.is_empty() && pool.page_count() <= 1 {
-                    let mut page = Page::new(PAGE_META);
-                    let mut h = DbHeader::new();
-                    h.page_count = 1;
-                    h.write(&mut page);
-                    page.seal();
+                if committed.is_empty() && is_unfinished(&prefix) && file_len <= PAGE_SIZE as u64 {
+                    let (h, page) = initial_header();
                     pool.install_page(PageId(0), page)?;
                     pool.set_page_count(1);
                     pool.prepare_commit(0);
@@ -165,11 +213,19 @@ impl<V: Vfs> Storage<V> {
             }
         };
 
+        if header.page_count > pool.page_count() {
+            return Err(DbError::Corrupted(format!(
+                "file has {} pages, the header says {}",
+                pool.page_count(),
+                header.page_count
+            )));
+        }
         let highest = max_page.saturating_add(1);
         let page_count = header.page_count.max(pool.page_count()).max(highest);
         pool.set_page_count(page_count);
         let mut header = header;
         header.page_count = page_count;
+        max_cts = max_cts.max(header.commit_ts);
         let recovered = !committed.is_empty();
 
         let storage = Storage {
@@ -182,6 +238,8 @@ impl<V: Vfs> Storage<V> {
             next_cts: Cell::new(max_cts.saturating_add(1)),
             durable_cts: Cell::new(max_cts),
             free_pages: RefCell::new(Vec::new()),
+            space: RefCell::new(HashMap::new()),
+            poisoned: Cell::new(false),
         };
         if recovered || storage.wal.borrow().end() >= WAL_CHECKPOINT_BYTES {
             storage.checkpoint()?;
@@ -214,6 +272,35 @@ impl<V: Vfs> Storage<V> {
         }
     }
 
+    pub fn note_space(&self, heap: PageId, page: PageId) {
+        self.space
+            .borrow_mut()
+            .entry(heap)
+            .or_default()
+            .insert(page);
+    }
+
+    /// A page with room, judged by `fits`. Pages that turn out too full are
+    /// dropped from the hints.
+    pub fn take_space(
+        &self,
+        heap: PageId,
+        fits: impl Fn(PageId) -> DbResult<bool>,
+    ) -> DbResult<Option<PageId>> {
+        loop {
+            let candidate = match self.space.borrow_mut().get_mut(&heap) {
+                Some(pages) => pages.pop_first(),
+                None => None,
+            };
+            match candidate {
+                // The heap's own hint takes over for the inserts that follow.
+                Some(page) if fits(page)? => return Ok(Some(page)),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
     pub fn page_count(&self) -> u32 {
         self.pool.page_count()
     }
@@ -236,6 +323,29 @@ impl<V: Vfs> Storage<V> {
         self.header.borrow().roots[kind as usize]
     }
 
+    /// Make timestamps up to `cts` count as committed.
+    pub fn raise_cts(&self, cts: u64) {
+        self.durable_cts.set(self.durable_cts.get().max(cts));
+        self.next_cts.set(self.next_cts.get().max(cts + 1));
+    }
+
+    pub fn version(&self) -> u32 {
+        self.header.borrow().version
+    }
+
+    pub fn set_version(&self, version: u32) {
+        self.header.borrow_mut().version = version;
+    }
+
+    fn check_usable(&self) -> DbResult<()> {
+        if self.poisoned.get() {
+            return Err(DbError::Io(std::io::Error::other(
+                "an earlier log write failed; reopen the database to recover",
+            )));
+        }
+        Ok(())
+    }
+
     pub fn set_root(&self, kind: RootKind, page: PageId) {
         self.header.borrow_mut().roots[kind as usize] = page.0;
     }
@@ -246,7 +356,6 @@ impl<V: Vfs> Storage<V> {
         {
             let mut page = guard.write();
             header.write(&mut page);
-            page.seal();
         }
         self.header.borrow_mut().page_count = self.pool.page_count();
         Ok(())
@@ -266,6 +375,7 @@ impl<V: Vfs> Storage<V> {
     where
         F: FnOnce(&Self) -> DbResult<()>,
     {
+        self.check_usable()?;
         let free_before = self.free_pages.borrow().clone();
         self.pool.begin_apply();
         if let Err(e) = apply(self) {
@@ -274,7 +384,11 @@ impl<V: Vfs> Storage<V> {
             let _ = self.reload_header();
             return Err(e);
         }
-        self.header.borrow_mut().page_count = self.pool.page_count();
+        {
+            let mut header = self.header.borrow_mut();
+            header.page_count = self.pool.page_count();
+            header.commit_ts = cts;
+        }
         if let Err(e) = self.sync_header_page() {
             self.pool.rollback_apply();
             *self.free_pages.borrow_mut() = free_before;
@@ -301,6 +415,9 @@ impl<V: Vfs> Storage<V> {
             }
             if res.is_ok() {
                 if let Err(e) = wal.sync() {
+                    // After a failed fsync nobody knows what is on disk, and a
+                    // retry can report success for data that was dropped.
+                    self.poisoned.set(true);
                     res = Err(e);
                 }
             }
@@ -310,7 +427,9 @@ impl<V: Vfs> Storage<V> {
             self.pool.rollback_apply();
             *self.free_pages.borrow_mut() = free_before;
             let _ = self.reload_header();
-            let _ = self.wal.borrow_mut().truncate(start);
+            if self.wal.borrow_mut().truncate(start, lsn).is_err() {
+                self.poisoned.set(true);
+            }
             return Err(e);
         }
         self.pool.commit_finalize(lsn);
@@ -320,8 +439,12 @@ impl<V: Vfs> Storage<V> {
     }
 
     pub fn checkpoint(&self) -> DbResult<()> {
+        self.check_usable()?;
         self.pool.flush_committed()?;
-        self.pool.sync()?;
+        if let Err(e) = self.pool.sync() {
+            self.poisoned.set(true);
+            return Err(e);
+        }
         let cts = self.durable_cts.get();
         let lsn = self
             .wal
@@ -343,11 +466,30 @@ impl<V: Vfs> Storage<V> {
             tmp.sync()?;
             checkpoint_lsn
         };
-        self.vfs.rename(&temp, &self.wal_path)?;
-        let (new_wal, _) = Wal::open(&self.vfs, &self.wal_path)?;
-        *self.wal.borrow_mut() = new_wal;
+        // From the rename on, the open WAL handle may point at an unlinked
+        // file, so any failure has to stop further commits.
+        let switched = self.switch_wal(&temp);
+        if switched.is_err() {
+            self.poisoned.set(true);
+        }
+        switched?;
         self.pool.commit_finalize(checkpoint_lsn);
         Ok(())
+    }
+
+    fn switch_wal(&self, temp: &str) -> DbResult<()> {
+        self.vfs.rename(temp, &self.wal_path)?;
+        self.vfs.sync_parent(&self.wal_path)?;
+        let (new_wal, _) = Wal::open(&self.vfs, &self.wal_path)?;
+        *self.wal.borrow_mut() = new_wal;
+        Ok(())
+    }
+
+    /// Checkpoint if the log has grown. Called after a commit is already
+    /// durable, so a failure here is not a failure of that commit: the log
+    /// still has everything and the next commit tries again.
+    pub fn checkpoint_if_needed(&self) {
+        let _ = self.maybe_checkpoint();
     }
 
     pub fn maybe_checkpoint(&self) -> DbResult<()> {

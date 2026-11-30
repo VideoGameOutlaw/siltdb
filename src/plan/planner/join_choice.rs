@@ -1,4 +1,8 @@
 use super::*;
+
+/// Above this many rows on both sides, sort-merge replaces the hash join.
+const MERGE_ROWS: f64 = 400.0;
+
 pub(super) fn choose_method(
     left: &Plan,
     right: &Plan,
@@ -13,12 +17,21 @@ pub(super) fn choose_method(
         if let PlanNode::Scan { table, alias, .. } = &right.node {
             if let Some(col) = column_of(&rk, Some(alias)) {
                 if let Some(t) = catalog.table(table) {
-                    if let Some(idx) = t.indexes.iter().find(|i| {
-                        i.columns
-                            .first()
-                            .map(|c| c.eq_ignore_ascii_case(&col))
-                            .unwrap_or(false)
-                    }) {
+                    if let Some(idx) = t
+                        .indexes
+                        .iter()
+                        .find(|i| {
+                            i.columns
+                                .first()
+                                .map(|c| c.eq_ignore_ascii_case(&col))
+                                .unwrap_or(false)
+                        })
+                        .filter(|_| {
+                            // An index probe costs about as much as hashing a
+                            // few rows, so probing has to skip most of the table.
+                            left.est_rows <= 64.0 || left.est_rows * 4.0 <= right.est_rows
+                        })
+                    {
                         return JoinMethod::IndexNestedLoop {
                             index: idx.name.clone(),
                             outer_key: lk,
@@ -28,7 +41,7 @@ pub(super) fn choose_method(
                 }
             }
         }
-        if kind == JoinKind::Inner && left.est_rows > 400.0 && right.est_rows > 400.0 {
+        if kind == JoinKind::Inner && left.est_rows > MERGE_ROWS && right.est_rows > MERGE_ROWS {
             return JoinMethod::Merge {
                 left_key: lk,
                 right_key: rk,
@@ -63,6 +76,35 @@ pub(super) fn equi_pair(cond: &Expr, left: &Schema, right: &Schema) -> Option<(E
         }
     }
     None
+}
+
+/// Estimated number of distinct values of a join key: from statistics, from a
+/// unique index, or a tenth of the rows.
+pub(super) fn distinct_keys<V: Vfs>(
+    plan: &Plan,
+    key: &Expr,
+    catalog: &Catalog,
+    storage: &Storage<V>,
+) -> f64 {
+    let guess = (plan.est_rows / 10.0).max(1.0);
+    let PlanNode::Scan { table, alias, .. } = &plan.node else {
+        return guess;
+    };
+    let (Some(col), Some(t)) = (column_of(key, Some(alias)), catalog.table(table)) else {
+        return guess;
+    };
+    if let Some(st) = catalog.stats.get(&(t.name.clone(), col.clone())) {
+        return (st.ndv as f64).max(1.0);
+    }
+    let unique = t
+        .indexes
+        .iter()
+        .any(|i| i.unique && i.columns.len() == 1 && i.columns[0].eq_ignore_ascii_case(&col));
+    if unique {
+        table_rows(storage, t).max(1.0)
+    } else {
+        guess
+    }
 }
 
 pub(super) fn column_of(expr: &Expr, table: Option<&str>) -> Option<String> {

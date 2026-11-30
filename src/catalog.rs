@@ -91,6 +91,15 @@ impl Catalog {
             .find(|i| i.name == lower)
     }
 
+    pub fn index_and_table(&self, name: &str) -> Option<(&IndexSchema, &TableSchema)> {
+        self.tables.values().find_map(|t| {
+            t.indexes
+                .iter()
+                .find(|i| i.name.eq_ignore_ascii_case(name))
+                .map(|i| (i, t))
+        })
+    }
+
     pub fn remove_index(&mut self, name: &str) -> Option<IndexSchema> {
         let lower = name.to_ascii_lowercase();
         for table in self.tables.values_mut() {
@@ -148,7 +157,7 @@ impl Catalog {
                 name: text(&vals, 2)?.to_string(),
                 ty,
                 not_null: boolean(&vals, 4)?,
-                default_sql: match &vals[5] {
+                default_sql: match field(&vals, 5)? {
                     Value::Null => None,
                     Value::Text(s) => Some(s.clone()),
                     _ => return Err(DbError::Corrupted("bad default".into())),
@@ -212,7 +221,7 @@ impl Catalog {
             let vals = crate::types::decode_row(&row.data)?;
             let table = text(&vals, 0)?.to_string();
             let column = text(&vals, 1)?.to_string();
-            let blob = match &vals[2] {
+            let blob = match field(&vals, 2)? {
                 Value::Blob(b) => b.clone(),
                 _ => return Err(DbError::Corrupted("bad stats blob".into())),
             };
@@ -333,6 +342,11 @@ fn insert<V: Vfs>(storage: &Storage<V>, heap: &Heap, cts: u64, values: &[Value])
     let data = crate::types::encode_row(values);
     heap.insert(storage, cts, 0, &data)?;
     Ok(())
+}
+
+fn field(vals: &[Value], i: usize) -> DbResult<&Value> {
+    vals.get(i)
+        .ok_or_else(|| DbError::Corrupted("catalog row is too short".into()))
 }
 
 fn text(vals: &[Value], i: usize) -> DbResult<&str> {
