@@ -147,7 +147,7 @@ fn insert_inner<V: Vfs>(
     let mut count = 0;
     for source in source_rows {
         let mut row = vec![Value::Null; table.columns.len()];
-        for (slot, value) in targets.iter().zip(source.into_iter()) {
+        for (slot, value) in targets.iter().zip(source) {
             row[*slot] = value;
         }
         for (i, col) in table.columns.iter().enumerate() {
